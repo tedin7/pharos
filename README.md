@@ -1,6 +1,6 @@
 # pharos
 
-[![BloodPkg](https://bloodpkg.org/badge/tedin7/pharos.svg)](https://bloodpkg.org/pkg/tedin7/pharos/)
+[![BloodPkg](https://img.shields.io/badge/BloodPkg-pharos__core-c41e3a.svg)](https://bloodpkg.org/pkg/tedin7/pharos/pharos_core/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Blood](https://img.shields.io/badge/blood-0.0.25-e3142b.svg)](https://github.com/anomalyco/blood)
 [![WASM](https://img.shields.io/badge/wasm-0%20imports%20%7C%20764%20KB-654ff0.svg)](wasm/README.md)
