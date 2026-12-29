@@ -52,8 +52,9 @@ On an extended 16-site suite (adding 6 unseen sites: `kernel.org`, `news.ycombin
 
 | Capability | Google Lighthouse `13.9.1` | Pharos `v0.1.0` |
 |---|---|---|
-| Runtime & install | Node.js + ~95 MB `node_modules` (`212 MB` total) | Single `4.65 MB` native binary (zero Node.js) |
-| Runner memory | `398–463 MB` Node RSS | `8–25 MB` cold (`3.4 MB` warm CLI, `6 MB` `--native`) |
+| Runtime & install | Node.js + ~95 MB `node_modules` (`212 MB` total) | Single `4.65 MB` native binary (zero Node.js; still uses Chromium for live audits) |
+| Total memory (incl. Chrome) | `1,681–2,029 MB` (Node + Chromium tree) | `731–762 MB` warm (`983–1,101 MB` cold) — **2.3×–2.7× less total RAM** (`~1.0–1.27 GB` saved) |
+| Runner memory (CLI only) | `398–463 MB` Node RSS | `8–25 MB` cold (`3.4 MB` warm CLI, `6 MB` `--native` 0-Chrome) |
 | Performance engine | JS Lantern (`@paulirish/trace_engine`) | Pure-Blood Lantern discrete-event DAG (`3,398 LOC`) |
 | Persistent warm mode | None (cold boot every run) | Built-in `pharos daemon` (`0.89–6.34 s` full Chromium audit) |
 | Multi-run median stability | External Lighthouse CI wrapper | Built-in `--runs N` (cold Chrome per run, median selection) |
