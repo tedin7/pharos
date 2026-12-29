@@ -156,9 +156,14 @@ pharos/
 
 ## Limitations
 
-- **No 450-frame filmstrip screenshots by default:** Pharos intentionally omits `disabled-by-default-devtools.screenshot` to stay 4×–18× faster and avoid multi-megabyte JPEG trace bloat. Speed Index uses Lantern's layout-based Speed Index (`computeLayoutBasedSpeedIndex`) rather than visual histogram filmstrip frames.
-- **Browser required for live CWV/a11y parity:** `--native` mode and `pharos_core.wasm` execute zero-Chrome static/HTTP audits and cannot execute client-side JavaScript or measure real Chromium layout/paint timings.
-- **Pre-alpha toolchain:** Built with Blood `0.0.25` (pre-alpha). Blood's stdlib TLS and compiler carry upstream pre-alpha caveats.
+Be aware of what Pharos intentionally omits or does not yet match 1:1 with Google Lighthouse `13.9.1`:
+
+- **No filmstrip screenshots / visual Speed Index:** Pharos omits `disabled-by-default-devtools.screenshot` to stay 4×–18× faster and avoid multi-megabyte JPEG trace bloat. Speed Index uses Lantern's layout-based Speed Index (`computeLayoutBasedSpeedIndex`) rather than visual filmstrip frame histograms, and HTML reports contain no screenshot strip.
+- **Real Chromium is still required for live parity:** Default browser and `daemon` modes drive a real Chromium binary over CDP — Pharos replaces the Node.js runtime, `node_modules`, and JS Trace Engine, not the browser itself. `--native` mode and `pharos_core.wasm` run with zero Chrome, but perform static/HTTP-only checks (no client-side JS execution, no real paint/CLS/TBT measurements).
+- **Variance on dynamic JS-heavy SPAs:** Across 10 public sites (`--runs 3` cold medians), mean |Δ| is `0.80 pts` (`2.50 pts` Performance, `max 7`), tighter than Lighthouse's own 3-run variance (`4.3` mean / `14` max). However, single runs (`--runs 1`) or pages with tasks straddling FCP (e.g. `svelte.dev`, where Lighthouse itself swung `18 pts` across 3 runs) can vary more — use `--runs 3` for CI regression gates.
+- **Narrower diagnostic surface than full Lighthouse:** Pharos implements **119** scoring and core diagnostic audits (30 Performance, 51 Accessibility, 22 Best Practices, 16 SEO). It does **not** include Lighthouse's newer Insights panels, full JS source-map symbolication, third-party entity database (`third-party-web`), or CSS/JS coverage unless `--trace` is passed.
+- **Native Accessibility engine (not `axe-core.js`):** Accessibility rules are implemented natively in Blood + DOM probe (modeled on `axe-core 4.14.1`, `0.30–0.44 pt` mean |Δ| across 16 sites, `14/16` exact `0`). Rare edge cases in deep Shadow DOM, cross-origin iframes, or complex dynamic ARIA widgets may differ from `axe-core.js`.
+- **Pre-alpha toolchain & platform support:** Written in Blood `0.0.25` (pre-alpha compiler and stdlib TLS; no backwards-compatibility guarantee before 1.0). Verified on Linux `aarch64` and `x86_64`; macOS and Windows are not yet battle-tested.
 
 ---
 
