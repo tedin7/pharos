@@ -1,0 +1,1520 @@
+namespace pharos_cdp
+
+pub struct CdpCapture {
+    pub snapshot: pharos_core.PageSnapshot
+    pub raw_trace_json: str
+}
+
+// ---------------------------------------------------------------------------
+// Internal JSON & interval helpers
+// ---------------------------------------------------------------------------
+
+priv fn opt_field_ok(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    match try c.opt_field(key) {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+}
+
+priv fn next_elem_ok(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    match try c.next_elem() {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+}
+
+priv fn raw_cursor_str(c: std.json.Cursor) -> str {
+    match try c.raw() {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes)
+        .Err(_) => ""
+    }
+}
+
+priv fn c_str(c: std.json.Cursor, key: str, fallback: str = "") -> str {
+    let .Some(v) = opt_field_ok(c, key) else { return fallback.clone() }
+    if (try v.kind()).ok() == .Some(.Str) {
+        return (try v.as_str()).ok() ?? fallback.clone()
+    }
+    fallback.clone()
+}
+
+priv fn c_str2(c: std.json.Cursor, k1: str, k2: str, fallback: str = "") -> str {
+    let v1 = c_str(c, k1, "")
+    if !v1.is_empty() { return v1 }
+    c_str(c, k2, fallback)
+}
+
+priv fn c_bool(c: std.json.Cursor, key: str, fallback: bool = false) -> bool {
+    let .Some(v) = opt_field_ok(c, key) else { return fallback }
+    if (try v.kind()).ok() == .Some(.Bool) {
+        return (try v.as_bool()).ok() ?? fallback
+    }
+    fallback
+}
+
+priv fn c_bool2(c: std.json.Cursor, k1: str, k2: str, fallback: bool = false) -> bool {
+    if opt_field_ok(c, k1) is .Some(v) && (try v.kind()).ok() == .Some(.Bool) {
+        return (try v.as_bool()).ok() ?? fallback
+    }
+    c_bool(c, k2, fallback)
+}
+
+priv fn c_f64(c: std.json.Cursor, key: str, fallback: f64 = 0.0) -> f64 {
+    let .Some(v) = opt_field_ok(c, key) else { return fallback }
+    if (try v.kind()).ok() == .Some(.Number) {
+        return (try v.as_f64()).ok() ?? fallback
+    }
+    fallback
+}
+
+priv fn c_f64_2(c: std.json.Cursor, k1: str, k2: str, fallback: f64 = 0.0) -> f64 {
+    if opt_field_ok(c, k1) is .Some(v) && (try v.kind()).ok() == .Some(.Number) {
+        return (try v.as_f64()).ok() ?? fallback
+    }
+    c_f64(c, k2, fallback)
+}
+
+priv fn c_u64(c: std.json.Cursor, key: str, fallback: u64 = 0) -> u64 {
+    let .Some(v) = opt_field_ok(c, key) else { return fallback }
+    if (try v.kind()).ok() == .Some(.Number) {
+        if (try v.as_u64()).ok() is .Some(n) { return n }
+        if (try v.as_f64()).ok() is .Some(f) && f >= 0.0 { return f.to_u64() }
+    }
+    fallback
+}
+
+priv fn c_u64_2(c: std.json.Cursor, k1: str, k2: str, fallback: u64 = 0) -> u64 {
+    if opt_field_ok(c, k1) is .Some(v) && (try v.kind()).ok() == .Some(.Number) {
+        if (try v.as_u64()).ok() is .Some(n) { return n }
+        if (try v.as_f64()).ok() is .Some(f) && f >= 0.0 { return f.to_u64() }
+    }
+    c_u64(c, k2, fallback)
+}
+
+priv fn c_i64(c: std.json.Cursor, key: str, fallback: i64 = 0) -> i64 {
+    let .Some(v) = opt_field_ok(c, key) else { return fallback }
+    if (try v.kind()).ok() == .Some(.Number) {
+        if (try v.as_i64()).ok() is .Some(n) { return n }
+        if (try v.as_f64()).ok() is .Some(f) { return f.to_i64() }
+    }
+    fallback
+}
+
+priv fn c_i64_2(c: std.json.Cursor, k1: str, k2: str, fallback: i64 = 0) -> i64 {
+    if opt_field_ok(c, k1) is .Some(v) && (try v.kind()).ok() == .Some(.Number) {
+        if (try v.as_i64()).ok() is .Some(n) { return n }
+        if (try v.as_f64()).ok() is .Some(f) { return f.to_i64() }
+    }
+    c_i64(c, k2, fallback)
+}
+
+priv fn c_str_vec(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = opt_field_ok(c, key) else { return out }
+    if (try arr.kind()).ok() != .Some(.Array) { return out }
+    let iter = arr
+    while next_elem_ok(mut iter) is .Some(el) {
+        if (try el.as_str()).ok() is .Some(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn c_str_vec2(c: std.json.Cursor, k1: str, k2: str) -> Vec<str> {
+    let a = c_str_vec(c, k1)
+    if !a.is_empty() { return a }
+    c_str_vec(c, k2)
+}
+
+priv fn parse_str_value(v: std.json.Cursor) -> str {
+    match try v.kind() {
+        .Ok(.Str) => (try v.as_str()).ok() ?? ""
+        .Ok(.Bool) => if (try v.as_bool()).ok() ?? false { "true" } else { "false" }
+        .Ok(.Number) => raw_cursor_str(v)
+        .Ok(.Object) => {
+            if opt_field_ok(v, "value") is .Some(inner) {
+                return parse_str_value(inner)
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn ax_value_str(c: std.json.Cursor, key: str) -> str {
+    let .Some(field) = opt_field_ok(c, key) else { return "" }
+    parse_str_value(field)
+}
+
+// Interval sweep for both CSS rule coverage and V8 JS block coverage.
+// Innermost range decides whether a byte range is used or unused.
+@derive(Copy)
+priv struct CovRange {
+    start: u64
+    end: u64
+    used: bool
+}
+
+@derive(Copy)
+priv struct CovPoint {
+    offset: u64
+    opens: bool
+    length: u64
+    used: bool
+}
+
+priv fn cov_point_before(a: CovPoint, b: CovPoint) -> bool {
+    if a.offset != b.offset { return a.offset < b.offset }
+    if a.opens != b.opens { return !a.opens }
+    if a.opens { a.length > b.length } else { a.length < b.length }
+}
+
+priv fn compute_range_totals(ranges: Vec<CovRange>) -> (u64, u64) {
+    if ranges.is_empty() { return (0, 0) }
+    let points: Vec<CovPoint> = []
+    for r in ranges {
+        if r.end <= r.start { continue }
+        let len = r.end - r.start
+        points.push(CovPoint { offset: r.start, opens: true, length: len, used: r.used })
+        points.push(CovPoint { offset: r.end, opens: false, length: len, used: r.used })
+    }
+    if points.is_empty() { return (0, 0) }
+    points.sort_by({ a, b =>
+        if cov_point_before(a, b) { .Less }
+        else if cov_point_before(b, a) { .Greater }
+        else { .Equal }
+    })
+    let stack: Vec<bool> = []
+    let total: u64 = 0
+    let used: u64 = 0
+    let last: u64 = 0
+    for pt in points {
+        if !stack.is_empty() && pt.offset > last {
+            let span = pt.offset - last
+            total += span
+            if stack[stack.len() - 1] { used += span }
+        }
+        last = pt.offset
+        if pt.opens {
+            stack.push(pt.used)
+        } else if !stack.is_empty() {
+            stack.truncate(stack.len() - 1)
+        }
+    }
+    let unused = if total > used { total - used } else { 0 }
+    (total, unused)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Accessibility.getFullAXTree Parser
+// ---------------------------------------------------------------------------
+
+priv fn is_deprecated_aria_role(role_lower: str) -> bool {
+    role_lower == "directory"
+}
+
+priv fn required_attrs_for_role(role_lower: str, focusable: bool) -> Vec<str> {
+    if role_lower == "checkbox" || role_lower == "switch" || role_lower == "menuitemcheckbox" ||
+        role_lower == "radio" || role_lower == "menuitemradio" {
+        return ["checked"]
+    }
+    if role_lower == "combobox" {
+        return ["expanded"]
+    }
+    if role_lower == "heading" {
+        return ["level"]
+    }
+    if role_lower == "meter" || role_lower == "slider" {
+        return ["valuenow"]
+    }
+    if role_lower == "scrollbar" {
+        return ["controls", "valuenow"]
+    }
+    if role_lower == "option" {
+        return ["selected"]
+    }
+    if role_lower == "separator" && focusable {
+        return ["valuenow"]
+    }
+    []
+}
+
+priv fn is_valid_aria_prop_name(name: str) -> bool {
+    let valid: Vec<str> = [
+        "aria-activedescendant", "aria-atomic", "aria-autocomplete", "aria-braillelabel",
+        "aria-brailleroledescription", "aria-busy", "aria-checked", "aria-colcount",
+        "aria-colindex", "aria-colindextext", "aria-colspan", "aria-controls", "aria-current",
+        "aria-describedby", "aria-description", "aria-details", "aria-disabled", "aria-dropeffect",
+        "aria-errormessage", "aria-expanded", "aria-flowto", "aria-grabbed", "aria-haspopup",
+        "aria-hidden", "aria-invalid", "aria-keyshortcuts", "aria-label", "aria-labelledby",
+        "aria-level", "aria-live", "aria-modal", "aria-multiline", "aria-multiselectable",
+        "aria-orientation", "aria-owns", "aria-placeholder", "aria-posinset", "aria-pressed",
+        "aria-readonly", "aria-relevant", "aria-required", "aria-roledescription", "aria-rowcount",
+        "aria-rowindex", "aria-rowindextext", "aria-rowspan", "aria-selected", "aria-setsize",
+        "aria-sort", "aria-valuemax", "aria-valuemin", "aria-valuenow", "aria-valuetext"
+    ]
+    valid.contains(name)
+}
+
+priv fn normalize_prop_name(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.starts_with("aria-") {
+        return lower[5..lower.len()].clone()
+    }
+    lower
+}
+
+priv fn is_valid_bool_str(val: str) -> bool {
+    val == "true" || val == "false"
+}
+
+priv fn is_valid_tristate_str(val: str) -> bool {
+    val == "true" || val == "false" || val == "mixed"
+}
+
+priv fn validate_ax_property(raw_name: str, val_lower: str) -> bool {
+    let lower = std.text.ascii_lower_str(raw_name)
+    if lower.starts_with("aria-") && !is_valid_aria_prop_name(lower) {
+        return false
+    }
+    if val_lower.is_empty() { return true }
+    let norm = normalize_prop_name(lower)
+    if norm == "checked" || norm == "pressed" {
+        return is_valid_tristate_str(val_lower)
+    }
+    if norm == "expanded" || norm == "selected" || norm == "disabled" || norm == "hidden" ||
+        norm == "required" || norm == "readonly" || norm == "modal" || norm == "multiline" ||
+        norm == "multiselectable" || norm == "busy" || norm == "atomic" {
+        return is_valid_bool_str(val_lower)
+    }
+    if norm == "live" {
+        return val_lower == "off" || val_lower == "polite" || val_lower == "assertive"
+    }
+    if norm == "orientation" {
+        return val_lower == "horizontal" || val_lower == "vertical"
+    }
+    if norm == "autocomplete" {
+        return val_lower == "inline" || val_lower == "list" || val_lower == "both" || val_lower == "none"
+    }
+    if norm == "sort" {
+        return val_lower == "ascending" || val_lower == "descending" || val_lower == "none" || val_lower == "other"
+    }
+    if norm == "haspopup" {
+        return val_lower == "true" || val_lower == "false" || val_lower == "menu" ||
+            val_lower == "listbox" || val_lower == "tree" || val_lower == "grid" || val_lower == "dialog"
+    }
+    if norm == "level" {
+        if (try std.num.parse_i64(val_lower)).ok() is .Some(lvl) {
+            return lvl >= 1
+        }
+        return false
+    }
+    true
+}
+
+priv struct RawAxNode {
+    node_id: str
+    role: str
+    name: str
+    ignored: bool
+    focusable: bool
+    parent_id: str
+    child_ids: Vec<str>
+    present_props: Set<str>
+    invalid_attrs: Vec<str>
+}
+
+pub fn parse_ax_tree_json(json_str: str) -> Vec<pharos_core.AxNode> {
+    let out: Vec<pharos_core.AxNode> = []
+    if json_str.trim().is_empty() { return out }
+    let root = std.json.Cursor.new(json_str)
+    if (try root.kind()).ok() != .Some(.Object) { return out }
+    let nodes_cursor = if opt_field_ok(root, "nodes") is .Some(n) {
+        n
+    } else if opt_field_ok(root, "result") is .Some(res) {
+        let .Some(n) = opt_field_ok(res, "nodes") else { return out }
+        n
+    } else {
+        return out
+    }
+    if (try nodes_cursor.kind()).ok() != .Some(.Array) { return out }
+
+    let raw_nodes: Vec<RawAxNode> = []
+    let id_to_role = Map.new<str, str>()
+    let child_to_parent = Map.new<str, str>()
+
+    let iter = nodes_cursor
+    while next_elem_ok(mut iter) is .Some(item) {
+        if (try item.kind()).ok() != .Some(.Object) { continue }
+        let node_id = c_str(item, "nodeId", "")
+        let role = ax_value_str(item, "role")
+        let name = ax_value_str(item, "name")
+        let ignored = c_bool(item, "ignored", false)
+        let parent_id = c_str(item, "parentId", "")
+        let child_ids = c_str_vec(item, "childIds")
+
+        let focusable = false
+        let present = Set.new<str>()
+        let invalid_attrs: Vec<str> = []
+
+        if opt_field_ok(item, "properties") is .Some(props_arr) {
+            if (try props_arr.kind()).ok() == .Some(.Array) {
+                let p_iter = props_arr
+                while next_elem_ok(mut p_iter) is .Some(prop) {
+                    if (try prop.kind()).ok() != .Some(.Object) { continue }
+                    let pname = c_str(prop, "name", "")
+                    if pname.is_empty() { continue }
+                    let pval = ax_value_str(prop, "value")
+                    let pval_lower = std.text.ascii_lower_str(pval)
+                    let norm = normalize_prop_name(pname)
+                    let _ = present.insert(norm.clone())
+                    if norm == "focusable" && pval_lower == "true" {
+                        focusable = true
+                    }
+                    if !validate_ax_property(pname, pval_lower) {
+                        invalid_attrs.push("$pname=$pval")
+                    }
+                }
+            }
+        }
+
+        if !node_id.is_empty() {
+            id_to_role.insert(node_id.clone(), role.clone())
+            for cid in child_ids {
+                child_to_parent.insert(cid.clone(), node_id.clone())
+            }
+        }
+        raw_nodes.push(RawAxNode {
+            node_id,
+            role,
+            name,
+            ignored,
+            focusable,
+            parent_id,
+            child_ids,
+            present_props: present,
+            invalid_attrs
+        })
+    }
+
+    for rn in raw_nodes {
+        let pid = if !rn.parent_id.is_empty() {
+            rn.parent_id.clone()
+        } else {
+            child_to_parent.lookup(rn.node_id) ?? ""
+        }
+        let parent_role = if !pid.is_empty() {
+            id_to_role.lookup(pid) ?? ""
+        } else {
+            ""
+        }
+        let child_roles: Vec<str> = []
+        for cid in rn.child_ids {
+            if id_to_role.lookup(cid) is .Some(crole) && !crole.is_empty() {
+                child_roles.push(crole)
+            }
+        }
+        let role_lower = std.text.ascii_lower_str(rn.role)
+        let missing: Vec<str> = []
+        if !rn.ignored {
+            for req in required_attrs_for_role(role_lower, rn.focusable) {
+                if !rn.present_props.contains(req) {
+                    missing.push("aria-$req")
+                }
+            }
+        }
+        out.push(pharos_core.AxNode {
+            node_id: rn.node_id.clone()
+            role: rn.role.clone()
+            name: rn.name.clone()
+            ignored: rn.ignored
+            focusable: rn.focusable
+            parent_role
+            child_roles
+            invalid_attrs: rn.invalid_attrs.clone()
+            missing_required_attrs: missing
+            deprecated_role: is_deprecated_aria_role(role_lower)
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. CSS & JS Coverage Parsers + Merger
+// ---------------------------------------------------------------------------
+
+pub fn parse_css_coverage_json(json_str: str) -> Vec<pharos_core.CoverageEntry> {
+    let out: Vec<pharos_core.CoverageEntry> = []
+    if json_str.trim().is_empty() { return out }
+    let root = std.json.Cursor.new(json_str)
+    let rkind = (try root.kind()).ok()
+
+    // Support bloodwright-style array: [{ url, text, ranges: [{start, end}] }]
+    if rkind == .Some(.Array) {
+        let iter = root
+        while next_elem_ok(mut iter) is .Some(item) {
+            if (try item.kind()).ok() != .Some(.Object) { continue }
+            let url = c_str(item, "url", "")
+            let text = c_str(item, "text", "")
+            let total = text.len()
+            let used_ranges: Vec<CovRange> = []
+            if opt_field_ok(item, "ranges") is .Some(rarr) && (try rarr.kind()).ok() == .Some(.Array) {
+                let riter = rarr
+                while next_elem_ok(mut riter) is .Some(rg) {
+                    let s = c_u64(rg, "start", 0)
+                    let e = c_u64(rg, "end", 0)
+                    if e > s { used_ranges.push(CovRange { start: s, end: e, used: true }) }
+                }
+            }
+            let (used_bytes, _) = compute_range_totals(used_ranges)
+            let eff_total = if total > used_bytes { total } else { used_bytes }
+            let unused = if eff_total > used_bytes { eff_total - used_bytes } else { 0 }
+            if eff_total > 0 {
+                out.push(pharos_core.CoverageEntry {
+                    url
+                    kind: "css"
+                    total_bytes: eff_total
+                    unused_bytes: unused
+                })
+            }
+        }
+        return out
+    }
+
+    if rkind != .Some(.Object) { return out }
+    let usage_arr = if opt_field_ok(root, "ruleUsage") is .Some(u) {
+        u
+    } else if opt_field_ok(root, "result") is .Some(res) {
+        let .Some(u) = opt_field_ok(res, "ruleUsage") else { return out }
+        u
+    } else {
+        return out
+    }
+    if (try usage_arr.kind()).ok() != .Some(.Array) { return out }
+
+    let sheets = Map.new<str, Vec<CovRange>>()
+    let sheet_urls = Map.new<str, str>()
+    let iter = usage_arr
+    while next_elem_ok(mut iter) is .Some(rule) {
+        if (try rule.kind()).ok() != .Some(.Object) { continue }
+        let sid = c_str(rule, "styleSheetId", "stylesheet")
+        let surl = c_str2(rule, "sourceURL", "url", "")
+        if !surl.is_empty() { sheet_urls.insert(sid.clone(), surl) }
+        let start = c_u64(rule, "startOffset", 0)
+        let end = c_u64(rule, "endOffset", 0)
+        let used = c_bool(rule, "used", false)
+        if end <= start { continue }
+        let list = sheets.remove(sid) ?? []
+        list.push(CovRange { start, end, used })
+        sheets.insert(sid, list)
+    }
+
+    for sid in sheets.keys_view() {
+        let .Some(ranges) = sheets.lookup(sid) else { continue }
+        let (total_bytes, unused_bytes) = compute_range_totals(ranges)
+        if total_bytes == 0 { continue }
+        let url = sheet_urls.lookup(sid) ?? "stylesheet:$sid"
+        out.push(pharos_core.CoverageEntry {
+            url
+            kind: "css"
+            total_bytes
+            unused_bytes
+        })
+    }
+    out
+}
+
+pub fn parse_js_coverage_json(json_str: str) -> Vec<pharos_core.CoverageEntry> {
+    let out: Vec<pharos_core.CoverageEntry> = []
+    if json_str.trim().is_empty() { return out }
+    let root = std.json.Cursor.new(json_str)
+    let rkind = (try root.kind()).ok()
+
+    let scripts_arr = if rkind == .Some(.Array) {
+        root
+    } else if rkind == .Some(.Object) {
+        let .Some(r1) = opt_field_ok(root, "result") else { return out }
+        if (try r1.kind()).ok() == .Some(.Array) {
+            r1
+        } else if (try r1.kind()).ok() == .Some(.Object) {
+            let .Some(r2) = opt_field_ok(r1, "result") else { return out }
+            r2
+        } else {
+            return out
+        }
+    } else {
+        return out
+    }
+
+    if (try scripts_arr.kind()).ok() != .Some(.Array) { return out }
+
+    let iter = scripts_arr
+    while next_elem_ok(mut iter) is .Some(script) {
+        if (try script.kind()).ok() != .Some(.Object) { continue }
+        let script_id = c_str(script, "scriptId", "")
+        let raw_url = c_str(script, "url", "")
+        let url = if !raw_url.is_empty() {
+            raw_url
+        } else if !script_id.is_empty() {
+            "script:$script_id"
+        } else {
+            "inline-script"
+        }
+        let source_len = c_str(script, "source", "").len()
+        let ranges: Vec<CovRange> = []
+        if opt_field_ok(script, "functions") is .Some(fns) && (try fns.kind()).ok() == .Some(.Array) {
+            let f_iter = fns
+            while next_elem_ok(mut f_iter) is .Some(func) {
+                if (try func.kind()).ok() != .Some(.Object) { continue }
+                if opt_field_ok(func, "ranges") is .Some(rarr) && (try rarr.kind()).ok() == .Some(.Array) {
+                    let r_iter = rarr
+                    while next_elem_ok(mut r_iter) is .Some(rg) {
+                        if (try rg.kind()).ok() != .Some(.Object) { continue }
+                        let start = c_u64(rg, "startOffset", 0)
+                        let end = c_u64(rg, "endOffset", 0)
+                        let count = c_u64(rg, "count", 0)
+                        if end > start {
+                            ranges.push(CovRange { start, end, used: count > 0 })
+                        }
+                    }
+                }
+            }
+        }
+        let (range_total, range_unused) = compute_range_totals(ranges)
+        let total_bytes = if source_len > range_total { source_len } else { range_total }
+        let used_bytes = if range_total >= range_unused { range_total - range_unused } else { 0 }
+        let unused_bytes = if total_bytes > used_bytes { total_bytes - used_bytes } else { 0 }
+        if total_bytes > 0 {
+            out.push(pharos_core.CoverageEntry {
+                url
+                kind: "js"
+                total_bytes
+                unused_bytes
+            })
+        }
+    }
+    out
+}
+
+pub fn merge_coverage(
+    css_entries: Vec<pharos_core.CoverageEntry>,
+    js_entries: Vec<pharos_core.CoverageEntry>
+) -> pharos_core.CoverageSummary {
+    let css_total: u64 = 0
+    let css_unused: u64 = 0
+    let js_total: u64 = 0
+    let js_unused: u64 = 0
+    let entries: Vec<pharos_core.CoverageEntry> = []
+    for e in css_entries {
+        css_total += e.total_bytes
+        css_unused += e.unused_bytes
+        entries.push(e.clone())
+    }
+    for e in js_entries {
+        js_total += e.total_bytes
+        js_unused += e.unused_bytes
+        entries.push(e.clone())
+    }
+    pharos_core.CoverageSummary {
+        css_total_bytes: css_total
+        css_unused_bytes: css_unused
+        js_total_bytes: js_total
+        js_unused_bytes: js_unused
+        entries
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Performance.getMetrics & PerformanceObserver Parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_long_tasks(arr: std.json.Cursor) -> Vec<pharos_core.LongTask> {
+    let out: Vec<pharos_core.LongTask> = []
+    if (try arr.kind()).ok() != .Some(.Array) { return out }
+    let iter = arr
+    while next_elem_ok(mut iter) is .Some(item) {
+        if (try item.kind()).ok() != .Some(.Object) { continue }
+        let start_ms = c_f64_2(item, "start_ms", "startTime", 0.0)
+        let duration_ms = c_f64_2(item, "duration_ms", "duration", 0.0)
+        let script_url = c_str2(item, "script_url", "scriptUrl", "")
+        if duration_ms > 0.0 {
+            out.push(pharos_core.LongTask { start_ms, duration_ms, script_url })
+        }
+    }
+    out
+}
+
+priv fn parse_layout_shifts(arr: std.json.Cursor) -> Vec<pharos_core.LayoutShiftEntry> {
+    let out: Vec<pharos_core.LayoutShiftEntry> = []
+    if (try arr.kind()).ok() != .Some(.Array) { return out }
+    let iter = arr
+    while next_elem_ok(mut iter) is .Some(item) {
+        if (try item.kind()).ok() != .Some(.Object) { continue }
+        let start_ms = c_f64_2(item, "start_ms", "startTime", 0.0)
+        let value = c_f64(item, "value", 0.0)
+        let had_recent_input = c_bool2(item, "had_recent_input", "hadRecentInput", false)
+        let selector = c_str(item, "selector", "")
+        if value > 0.0 {
+            out.push(pharos_core.LayoutShiftEntry { start_ms, value, had_recent_input, selector })
+        }
+    }
+    out
+}
+
+pub fn parse_perf_metrics_json(json_str: str, base: pharos_core.TraceMetrics) -> pharos_core.TraceMetrics {
+    let out = base.clone()
+    if json_str.trim().is_empty() { return out }
+    let root = std.json.Cursor.new(json_str)
+    if (try root.kind()).ok() != .Some(.Object) { return out }
+
+    // Unwrap optional CDP { "result": { ... } } envelope
+    let obj = if opt_field_ok(root, "result") is .Some(res) && (try res.kind()).ok() == .Some(.Object) {
+        res
+    } else {
+        root
+    }
+
+    // Part A: CDP Performance.getMetrics -> { metrics: [{ name, value }] }
+    if opt_field_ok(obj, "metrics") is .Some(marr) && (try marr.kind()).ok() == .Some(.Array) {
+        let nav_start_sec: f64 = 0.0
+        let fmp_sec: f64 = 0.0
+        let script_sec: f64 = 0.0
+        let layout_sec: f64 = 0.0
+        let style_sec: f64 = 0.0
+        let task_sec: f64 = 0.0
+        let iter = marr
+        while next_elem_ok(mut iter) is .Some(entry) {
+            if (try entry.kind()).ok() != .Some(.Object) { continue }
+            let name = c_str(entry, "name", "")
+            let val = c_f64(entry, "value", 0.0)
+            if name == "NavigationStart" { nav_start_sec = val }
+            else if name == "FirstMeaningfulPaint" { fmp_sec = val }
+            else if name == "ScriptDuration" { script_sec = val }
+            else if name == "LayoutDuration" { layout_sec = val }
+            else if name == "RecalcStyleDuration" { style_sec = val }
+            else if name == "TaskDuration" { task_sec = val }
+        }
+        if nav_start_sec > 0.0 && out.nav_start_ms == 0.0 {
+            out.nav_start_ms = nav_start_sec * 1000.0
+        }
+        if fmp_sec > nav_start_sec && nav_start_sec > 0.0 && out.fmp_ms == 0.0 {
+            out.fmp_ms = (fmp_sec - nav_start_sec) * 1000.0
+            out.has_trace = true
+        }
+        if script_sec > 0.0 && out.total_bootup_ms == 0.0 {
+            out.total_bootup_ms = script_sec * 1000.0
+        }
+        if out.main_thread_slices.is_empty() && (script_sec > 0.0 || layout_sec > 0.0 || style_sec > 0.0 || task_sec > 0.0) {
+            if script_sec > 0.0 {
+                out.main_thread_slices.push(pharos_core.MainThreadSlice { category: "scriptEvaluation", duration_ms: script_sec * 1000.0 })
+            }
+            if layout_sec > 0.0 {
+                out.main_thread_slices.push(pharos_core.MainThreadSlice { category: "styleLayout", duration_ms: (layout_sec + style_sec) * 1000.0 })
+            } else if style_sec > 0.0 {
+                out.main_thread_slices.push(pharos_core.MainThreadSlice { category: "styleLayout", duration_ms: style_sec * 1000.0 })
+            }
+            let known = script_sec + layout_sec + style_sec
+            if task_sec > known {
+                out.main_thread_slices.push(pharos_core.MainThreadSlice { category: "other", duration_ms: (task_sec - known) * 1000.0 })
+            }
+        }
+    }
+
+    // Part B: PerformanceObserver / NavigationTiming fallback fields
+    let ttfb = c_f64_2(obj, "ttfb_ms", "ttfbMs", 0.0)
+    if ttfb > 0.0 && out.ttfb_ms == 0.0 {
+        out.ttfb_ms = ttfb
+        out.has_trace = true
+    }
+    let fcp = c_f64_2(obj, "fcp_ms", "fcpMs", 0.0)
+    if fcp > 0.0 && out.fcp_ms == 0.0 {
+        out.fcp_ms = fcp
+        out.has_trace = true
+    }
+    let lcp = c_f64_2(obj, "lcp_ms", "lcpMs", 0.0)
+    if lcp > 0.0 && out.lcp_ms == 0.0 {
+        out.lcp_ms = lcp
+        out.has_trace = true
+    }
+    let lcp_sel = c_str2(obj, "lcp_selector", "lcpSelector", "")
+    if !lcp_sel.is_empty() && out.lcp_selector.is_empty() {
+        out.lcp_selector = lcp_sel
+    }
+    let lcp_u = c_str2(obj, "lcp_url", "lcpUrl", "")
+    if !lcp_u.is_empty() && out.lcp_url.is_empty() {
+        out.lcp_url = lcp_u
+    }
+    let fmp = c_f64_2(obj, "fmp_ms", "fmpMs", 0.0)
+    if fmp > 0.0 && out.fmp_ms == 0.0 {
+        out.fmp_ms = fmp
+        out.has_trace = true
+    }
+    let cls = c_f64(obj, "cls", 0.0)
+    if cls > 0.0 && out.cls == 0.0 {
+        out.cls = cls
+        out.has_trace = true
+    }
+    let tbt = c_f64_2(obj, "tbt_ms", "tbtMs", 0.0)
+    if tbt > 0.0 && out.tbt_ms == 0.0 {
+        out.tbt_ms = tbt
+        out.has_trace = true
+    }
+    let tti = c_f64_2(obj, "tti_ms", "ttiMs", 0.0)
+    if tti > 0.0 && out.tti_ms == 0.0 {
+        out.tti_ms = tti
+        out.has_trace = true
+    }
+    let si = c_f64_2(obj, "speed_index_ms", "speedIndexMs", 0.0)
+    if si > 0.0 && out.speed_index_ms == 0.0 {
+        out.speed_index_ms = si
+        out.has_trace = true
+    }
+    let inp = c_f64_2(obj, "inp_ms", "inpMs", 0.0)
+    if inp > 0.0 && out.inp_ms == 0.0 {
+        out.inp_ms = inp
+        out.has_trace = true
+    }
+
+    if out.long_tasks.is_empty() {
+        if opt_field_ok(obj, "long_tasks") is .Some(lt) {
+            out.long_tasks = parse_long_tasks(lt)
+        } else if opt_field_ok(obj, "longTasks") is .Some(lt) {
+            out.long_tasks = parse_long_tasks(lt)
+        }
+    }
+    if out.layout_shifts.is_empty() {
+        if opt_field_ok(obj, "layout_shifts") is .Some(ls) {
+            out.layout_shifts = parse_layout_shifts(ls)
+        } else if opt_field_ok(obj, "layoutShifts") is .Some(ls) {
+            out.layout_shifts = parse_layout_shifts(ls)
+        }
+    }
+
+    // Derive TBT and Max Potential FID from long tasks if not already set
+    if !out.long_tasks.is_empty() {
+        let computed_tbt: f64 = 0.0
+        let max_dur: f64 = 0.0
+        let fcp_floor = out.fcp_ms
+        for task in out.long_tasks {
+            if task.duration_ms > max_dur { max_dur = task.duration_ms }
+            if task.duration_ms > 50.0 && (fcp_floor == 0.0 || task.start_ms + task.duration_ms >= fcp_floor) {
+                computed_tbt += task.duration_ms - 50.0
+            }
+        }
+        if out.tbt_ms == 0.0 && computed_tbt > 0.0 {
+            out.tbt_ms = computed_tbt
+            out.has_trace = true
+        }
+        if out.max_potential_fid_ms == 0.0 && max_dur > 0.0 {
+            out.max_potential_fid_ms = max_dur
+        }
+    }
+
+    // Derive CLS from layout_shifts if not explicitly provided
+    if out.cls == 0.0 && !out.layout_shifts.is_empty() {
+        let sum: f64 = 0.0
+        for s in out.layout_shifts {
+            if !s.had_recent_input { sum += s.value }
+        }
+        if sum > 0.0 {
+            out.cls = sum
+            out.has_trace = true
+        }
+    }
+
+    // Approximate Speed Index from FCP/LCP when trace screenshots are absent
+    if out.speed_index_ms == 0.0 && out.fcp_ms > 0.0 {
+        out.speed_index_ms = if out.lcp_ms > out.fcp_ms {
+            out.fcp_ms + (out.lcp_ms - out.fcp_ms) * 0.45
+        } else {
+            out.fcp_ms
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 4. Single-Shot DOM / Computed-Color / Resource / Library Probe Parser
+// ---------------------------------------------------------------------------
+
+priv fn unwrap_probe_payload(json_str: str) -> str {
+    let trimmed = json_str.trim()
+    if trimmed.is_empty() { return "" }
+    let root = std.json.Cursor.new(trimmed)
+    if (try root.kind()).ok() != .Some(.Object) { return trimmed.clone() }
+    if opt_field_ok(root, "result") is .Some(res) && (try res.kind()).ok() == .Some(.Object) {
+        if opt_field_ok(res, "result") is .Some(inner) && (try inner.kind()).ok() == .Some(.Object) {
+            let val = c_str(inner, "value", "")
+            if !val.is_empty() { return val }
+        }
+        let val = c_str(res, "value", "")
+        if !val.is_empty() { return val }
+    }
+    trimmed.clone()
+}
+
+priv fn parse_header_entries(arr: std.json.Cursor) -> Vec<pharos_core.HeaderEntry> {
+    let out: Vec<pharos_core.HeaderEntry> = []
+    if (try arr.kind()).ok() != .Some(.Array) { return out }
+    let iter = arr
+    while next_elem_ok(mut iter) is .Some(item) {
+        if (try item.kind()).ok() != .Some(.Object) { continue }
+        let name = c_str(item, "name", "")
+        let value = c_str(item, "value", "")
+        if !name.is_empty() {
+            out.push(pharos_core.HeaderEntry { name, value })
+        }
+    }
+    out
+}
+
+priv fn parse_probe_images(arr: std.json.Cursor) -> Vec<pharos_core.ImageInfo> {
+    let out: Vec<pharos_core.ImageInfo> = []
+    if (try arr.kind()).ok() != .Some(.Array) { return out }
+    let iter = arr
+    while next_elem_ok(mut iter) is .Some(item) {
+        if (try item.kind()).ok() != .Some(.Object) { continue }
+        let alt = c_str(item, "alt", "")
+        let has_alt = c_bool2(item, "has_alt", "hasAlt", !alt.is_empty())
+        let width_attr = c_u64_2(item, "width_attr", "widthAttr", 0)
+        let height_attr = c_u64_2(item, "height_attr", "heightAttr", 0)
+        out.push(pharos_core.ImageInfo {
+            src: c_str(item, "src", "")
+            alt
+            has_alt
+            has_width: c_bool2(item, "has_width", "hasWidth", width_attr > 0)
+            has_height: c_bool2(item, "has_height", "hasHeight", height_attr > 0)
+            width_attr
+            height_attr
+            natural_width: c_u64_2(item, "natural_width", "naturalWidth", 0)
+            natural_height: c_u64_2(item, "natural_height", "naturalHeight", 0)
+            displayed_width: c_u64_2(item, "displayed_width", "displayedWidth", 0)
+            displayed_height: c_u64_2(item, "displayed_height", "displayedHeight", 0)
+            loading: c_str(item, "loading", "")
+            fetch_priority: c_str2(item, "fetch_priority", "fetchPriority", "")
+            is_offscreen: c_bool2(item, "is_offscreen", "isOffscreen", false)
+            format: c_str(item, "format", "")
+            transfer_bytes: c_u64_2(item, "transfer_bytes", "transferBytes", 0)
+        })
+    }
+    out
+}
+
+priv fn parse_probe_links(arr: std.json.Cursor) -> Vec<pharos_core.LinkInfo> {
+    let out: Vec<pharos_core.LinkInfo> = []
+    if (try arr.kind()).ok() != .Some(.Array) { return out }
+    let iter = arr
+    while next_elem_ok(mut iter) is .Some(item) {
+        if (try item.kind()).ok() != .Some(.Object) { continue }
+        let href = c_str(item, "href", "")
+        let is_crawlable = c_bool2(item, "is_crawlable", "isCrawlable",
+            !href.is_empty() && !href.starts_with("javascript:"))
+        out.push(pharos_core.LinkInfo {
+            href
+            text: c_str(item, "text", "")
+            aria_label: c_str2(item, "aria_label", "ariaLabel", "")
+            rel: c_str(item, "rel", "")
+            is_crawlable
+            target: c_str(item, "target", "")
+        })
+    }
+    out
+}
+
+priv fn parse_probe_headings(arr: std.json.Cursor) -> Vec<pharos_core.HeadingInfo> {
+    let out: Vec<pharos_core.HeadingInfo> = []
+    if (try arr.kind()).ok() != .Some(.Array) { return out }
+    let iter = arr
+    while next_elem_ok(mut iter) is .Some(item) {
+        if (try item.kind()).ok() != .Some(.Object) { continue }
+        let level = c_u64(item, "level", 0)
+        if level >= 1 && level <= 6 {
+            out.push(pharos_core.HeadingInfo {
+                level
+                text: c_str(item, "text", "")
+            })
+        }
+    }
+    out
+}
+
+priv fn parse_probe_form_controls(arr: std.json.Cursor) -> Vec<pharos_core.FormControlInfo> {
+    let out: Vec<pharos_core.FormControlInfo> = []
+    if (try arr.kind()).ok() != .Some(.Array) { return out }
+    let iter = arr
+    while next_elem_ok(mut iter) is .Some(item) {
+        if (try item.kind()).ok() != .Some(.Object) { continue }
+        out.push(pharos_core.FormControlInfo {
+            tag: c_str(item, "tag", "")
+            input_type: c_str2(item, "input_type", "inputType", "")
+            id: c_str(item, "id", "")
+            name: c_str(item, "name", "")
+            has_label: c_bool2(item, "has_label", "hasLabel", false)
+            aria_label: c_str2(item, "aria_label", "ariaLabel", "")
+            alt: c_str(item, "alt", "")
+            prevents_paste: c_bool2(item, "prevents_paste", "preventsPaste", false)
+        })
+    }
+    out
+}
+
+priv fn parse_probe_elements(arr: std.json.Cursor) -> Vec<pharos_core.ElementCheckInfo> {
+    let out: Vec<pharos_core.ElementCheckInfo> = []
+    if (try arr.kind()).ok() != .Some(.Array) { return out }
+    let iter = arr
+    while next_elem_ok(mut iter) is .Some(item) {
+        if (try item.kind()).ok() != .Some(.Object) { continue }
+        let attrs: Vec<pharos_core.HeaderEntry> = if opt_field_ok(item, "attrs") is .Some(a) {
+            parse_header_entries(a)
+        } else { [] }
+        let fg_rgb = c_u64_2(item, "fg_rgb", "fgRgb", 0)
+        let bg_rgb = c_u64_2(item, "bg_rgb", "bgRgb", 0)
+        let has_colors = c_bool2(item, "has_colors", "hasColors", fg_rgb != 0 || bg_rgb != 0)
+        out.push(pharos_core.ElementCheckInfo {
+            tag: c_str(item, "tag", "")
+            id: c_str(item, "id", "")
+            role: c_str(item, "role", "")
+            name: c_str(item, "name", "")
+            aria_hidden: c_bool2(item, "aria_hidden", "ariaHidden", false)
+            focusable: c_bool(item, "focusable", false)
+            tabindex: c_i64(item, "tabindex", 0)
+            has_tabindex: c_bool2(item, "has_tabindex", "hasTabindex", false)
+            fg_rgb
+            bg_rgb
+            has_colors
+            font_size_px: c_f64_2(item, "font_size_px", "fontSizePx", 0.0)
+            is_bold: c_bool2(item, "is_bold", "isBold", false)
+            width_px: c_f64_2(item, "width_px", "widthPx", 0.0)
+            height_px: c_f64_2(item, "height_px", "heightPx", 0.0)
+            attrs
+        })
+    }
+    out
+}
+
+priv fn parse_probe_requests(arr: std.json.Cursor, page_origin: str) -> Vec<pharos_core.NetworkRequest> {
+    let out: Vec<pharos_core.NetworkRequest> = []
+    if (try arr.kind()).ok() != .Some(.Array) { return out }
+    let iter = arr
+    while next_elem_ok(mut iter) is .Some(item) {
+        if (try item.kind()).ok() != .Some(.Object) { continue }
+        let url = c_str2(item, "url", "name", "")
+        if url.is_empty() { continue }
+        let is_https = c_bool2(item, "is_https", "isHttps", url.starts_with("https://"))
+        let default_third_party = !page_origin.is_empty() && !url.starts_with(page_origin) &&
+            (url.starts_with("http://") || url.starts_with("https://"))
+        let start_ms = c_f64_2(item, "start_ms", "startTime", 0.0)
+        let response_start_ms = c_f64_2(item, "response_start_ms", "responseStart", start_ms)
+        let end_ms = c_f64_2(item, "end_ms", "responseEnd", start_ms + c_f64(item, "duration", 0.0))
+        out.push(pharos_core.NetworkRequest {
+            url
+            resource_type: c_str2(item, "resource_type", "initiatorType", "other")
+            mime_type: c_str2(item, "mime_type", "mimeType", "")
+            status_code: c_u64_2(item, "status_code", "responseStatus", 200)
+            protocol: c_str2(item, "protocol", "nextHopProtocol", "")
+            start_ms
+            response_start_ms
+            end_ms
+            transfer_bytes: c_u64_2(item, "transfer_bytes", "transferSize", 0)
+            decoded_bytes: c_u64_2(item, "decoded_bytes", "decodedBodySize", 0)
+            is_render_blocking: c_bool2(item, "is_render_blocking", "isRenderBlocking",
+                c_str(item, "renderBlockingStatus", "") == "blocking")
+            is_third_party: c_bool2(item, "is_third_party", "isThirdParty", default_third_party)
+            is_https
+            cache_max_age_sec: c_i64_2(item, "cache_max_age_sec", "cacheMaxAgeSec", -1)
+            content_encoding: c_str2(item, "content_encoding", "contentEncoding", "")
+            initiator_url: c_str2(item, "initiator_url", "initiatorUrl", "")
+            priority: c_str(item, "priority", "")
+        })
+    }
+    out
+}
+
+priv fn parse_probe_console(arr: std.json.Cursor) -> Vec<pharos_core.ConsoleIssue> {
+    let out: Vec<pharos_core.ConsoleIssue> = []
+    if (try arr.kind()).ok() != .Some(.Array) { return out }
+    let iter = arr
+    while next_elem_ok(mut iter) is .Some(item) {
+        if (try item.kind()).ok() != .Some(.Object) { continue }
+        let text = c_str(item, "text", "")
+        if text.is_empty() { continue }
+        out.push(pharos_core.ConsoleIssue {
+            source: c_str(item, "source", "javascript")
+            level: c_str(item, "level", "error")
+            text
+            url: c_str(item, "url", "")
+        })
+    }
+    out
+}
+
+priv fn url_origin(url: str) -> str {
+    let scheme_end = if url.starts_with("https://") { 8 }
+        else if url.starts_with("http://") { 7 }
+        else { return "" }
+    let slash = try { url.find_from("/", scheme_end)? } catch { std.NotFound { .. } => url.len() }
+    url[0..slash].clone()
+}
+
+priv fn detect_vulnerable_libs(libs: Vec<str>, explicit: Vec<str>) -> Vec<str> {
+    let out = explicit.clone()
+    for lib in libs {
+        let lower = std.text.ascii_lower_str(lib)
+        let vuln = (lower.starts_with("jquery@1.") || lower.starts_with("jquery@2.") ||
+            lower.starts_with("jquery@3.0.") || lower.starts_with("jquery@3.1.") ||
+            lower.starts_with("jquery@3.2.") || lower.starts_with("jquery@3.3.") ||
+            lower.starts_with("jquery@3.4.")) ||
+            lower.starts_with("angularjs@1.") ||
+            (lower.starts_with("lodash@3.") || lower.starts_with("lodash@4.17.1"))
+        if vuln && !out.contains(lib) {
+            out.push(lib.clone())
+        }
+    }
+    out
+}
+
+pub fn parse_dom_probe_json(json_str: str, base_snap: pharos_core.PageSnapshot) -> pharos_core.PageSnapshot {
+    let snap = base_snap.clone()
+    let payload = unwrap_probe_payload(json_str)
+    if payload.is_empty() { return snap }
+    let root = std.json.Cursor.new(payload)
+    if (try root.kind()).ok() != .Some(.Object) { return snap }
+
+    let final_url = c_str2(root, "final_url", "finalUrl", c_str(root, "url", ""))
+    if !final_url.is_empty() {
+        snap.final_url = final_url.clone()
+        snap.is_https = final_url.starts_with("https://")
+    }
+    let html = c_str2(root, "html", "outerHTML", "")
+    if !html.is_empty() { snap.html = html }
+
+    let status_code = c_u64_2(root, "status_code", "statusCode", 0)
+    if status_code > 0 { snap.status_code = status_code }
+
+    let redirs = c_u64_2(root, "redirect_count", "redirectCount", 0)
+    if redirs > 0 { snap.redirect_count = redirs }
+
+    // DOM summary metrics (read from root or nested `dom` object)
+    let dom_obj = if opt_field_ok(root, "dom") is .Some(d) && (try d.kind()).ok() == .Some(.Object) {
+        d
+    } else {
+        root
+    }
+
+    let total_nodes = c_u64_2(dom_obj, "total_nodes", "totalNodes", 0)
+    if total_nodes > 0 { snap.dom.total_nodes = total_nodes }
+    let max_depth = c_u64_2(dom_obj, "max_depth", "maxDepth", 0)
+    if max_depth > 0 { snap.dom.max_depth = max_depth }
+    let max_children = c_u64_2(dom_obj, "max_children", "maxChildren", 0)
+    if max_children > 0 { snap.dom.max_children = max_children }
+
+    if opt_field_ok(dom_obj, "has_doctype").is_some() || opt_field_ok(dom_obj, "hasDoctype").is_some() {
+        snap.dom.has_doctype = c_bool2(dom_obj, "has_doctype", "hasDoctype", snap.dom.has_doctype)
+    }
+    let charset = c_str(dom_obj, "charset", "")
+    if !charset.is_empty() { snap.dom.charset = charset }
+    let html_lang = c_str2(dom_obj, "html_lang", "htmlLang", "")
+    if !html_lang.is_empty() { snap.dom.html_lang = html_lang }
+    let html_xml_lang = c_str2(dom_obj, "html_xml_lang", "htmlXmlLang", "")
+    if !html_xml_lang.is_empty() { snap.dom.html_xml_lang = html_xml_lang }
+    let title = c_str(dom_obj, "title", "")
+    if !title.is_empty() { snap.dom.title = title }
+    let meta_desc = c_str2(dom_obj, "meta_description", "metaDescription", "")
+    if !meta_desc.is_empty() { snap.dom.meta_description = meta_desc }
+    let meta_robots = c_str2(dom_obj, "meta_robots", "metaRobots", "")
+    if !meta_robots.is_empty() { snap.dom.meta_robots = meta_robots }
+    let meta_viewport = c_str2(dom_obj, "meta_viewport", "metaViewport", "")
+    if !meta_viewport.is_empty() { snap.dom.meta_viewport = meta_viewport }
+    if c_bool2(dom_obj, "has_meta_refresh", "hasMetaRefresh", false) {
+        snap.dom.has_meta_refresh = true
+    }
+    let canonical = c_str2(dom_obj, "canonical_url", "canonicalUrl", "")
+    if !canonical.is_empty() { snap.dom.canonical_url = canonical }
+    if opt_field_ok(dom_obj, "hreflangEntries") is .Some(hl) {
+        snap.dom.hreflang_entries = parse_header_entries(hl)
+    } else if opt_field_ok(dom_obj, "hreflang_entries") is .Some(hl) {
+        snap.dom.hreflang_entries = parse_header_entries(hl)
+    }
+    if opt_field_ok(dom_obj, "ogTags") is .Some(og) {
+        snap.dom.og_tags = parse_header_entries(og)
+    } else if opt_field_ok(dom_obj, "og_tags") is .Some(og) {
+        snap.dom.og_tags = parse_header_entries(og)
+    }
+    let jld = c_str_vec2(dom_obj, "json_ld_blocks", "jsonLdBlocks")
+    if !jld.is_empty() { snap.dom.json_ld_blocks = jld }
+    if c_bool2(dom_obj, "has_main_landmark", "hasMainLandmark", false) {
+        snap.dom.has_main_landmark = true
+    }
+    if c_bool2(dom_obj, "has_skip_link", "hasSkipLink", false) {
+        snap.dom.has_skip_link = true
+    }
+    if c_bool2(dom_obj, "body_aria_hidden", "bodyAriaHidden", false) {
+        snap.dom.body_aria_hidden = true
+    }
+    let dup_ids = c_str_vec2(dom_obj, "duplicate_ids", "duplicateIds")
+    if !dup_ids.is_empty() { snap.dom.duplicate_ids = dup_ids }
+    let preconnects = c_str_vec2(dom_obj, "preconnect_origins", "preconnectOrigins")
+    if !preconnects.is_empty() { snap.dom.preconnect_origins = preconnects }
+    let font_no_disp = c_u64_2(dom_obj, "font_face_without_display", "fontFaceWithoutDisplay", 0)
+    if font_no_disp > 0 { snap.dom.font_face_without_display = font_no_disp }
+    let small_text = c_f64_2(dom_obj, "small_text_pct", "smallTextPct", 0.0)
+    if small_text > 0.0 { snap.dom.small_text_pct = small_text }
+    let small_taps = c_u64_2(dom_obj, "small_tap_targets", "smallTapTargets", 0)
+    if small_taps > 0 { snap.dom.small_tap_targets = small_taps }
+
+    if opt_field_ok(dom_obj, "images") is .Some(imgs) {
+        snap.dom.images = parse_probe_images(imgs)
+    } else if opt_field_ok(root, "images") is .Some(imgs) {
+        snap.dom.images = parse_probe_images(imgs)
+    }
+    if opt_field_ok(dom_obj, "links") is .Some(lnks) {
+        snap.dom.links = parse_probe_links(lnks)
+    } else if opt_field_ok(root, "links") is .Some(lnks) {
+        snap.dom.links = parse_probe_links(lnks)
+    }
+    if opt_field_ok(dom_obj, "headings") is .Some(hds) {
+        snap.dom.headings = parse_probe_headings(hds)
+    } else if opt_field_ok(root, "headings") is .Some(hds) {
+        snap.dom.headings = parse_probe_headings(hds)
+    }
+    if opt_field_ok(dom_obj, "form_controls") is .Some(fc) {
+        snap.dom.form_controls = parse_probe_form_controls(fc)
+    } else if opt_field_ok(dom_obj, "formControls") is .Some(fc) {
+        snap.dom.form_controls = parse_probe_form_controls(fc)
+    } else if opt_field_ok(root, "formControls") is .Some(fc) {
+        snap.dom.form_controls = parse_probe_form_controls(fc)
+    }
+    if opt_field_ok(dom_obj, "elements") is .Some(els) {
+        snap.dom.elements = parse_probe_elements(els)
+    } else if opt_field_ok(root, "elements") is .Some(els) {
+        snap.dom.elements = parse_probe_elements(els)
+    }
+
+    // Performance / Resource Timing entries
+    let origin = url_origin(snap.final_url)
+    if opt_field_ok(root, "resources") is .Some(res_arr) {
+        snap.requests = parse_probe_requests(res_arr, origin)
+    } else if opt_field_ok(root, "requests") is .Some(res_arr) {
+        snap.requests = parse_probe_requests(res_arr, origin)
+    }
+
+    // Mixed content detection on HTTPS pages
+    let explicit_mixed = c_str_vec2(root, "mixed_content_urls", "mixedContentUrls")
+    for m in explicit_mixed {
+        if !snap.mixed_content_urls.contains(m) { snap.mixed_content_urls.push(m.clone()) }
+    }
+    if snap.is_https {
+        for req in snap.requests {
+            if req.url.starts_with("http://") && !snap.mixed_content_urls.contains(req.url) {
+                snap.mixed_content_urls.push(req.url.clone())
+            }
+        }
+    }
+
+    // Console errors & deprecations
+    if opt_field_ok(root, "console_issues") is .Some(ci) {
+        snap.console_issues = parse_probe_console(ci)
+    } else if opt_field_ok(root, "consoleErrors") is .Some(ci) {
+        snap.console_issues = parse_probe_console(ci)
+    }
+    let deps = c_str_vec(root, "deprecations")
+    if !deps.is_empty() { snap.deprecations = deps }
+
+    // JS libraries & known vulnerable libraries
+    let libs = c_str_vec2(root, "js_libraries", "jsLibraries")
+    if !libs.is_empty() {
+        snap.js_libraries = libs.clone()
+    }
+    let explicit_vuln = c_str_vec2(root, "vulnerable_libraries", "vulnerableLibraries")
+    snap.vulnerable_libraries = detect_vulnerable_libs(snap.js_libraries, explicit_vuln)
+
+    // Robots.txt status probed over the page's active connection
+    if c_bool2(root, "has_robots_txt", "hasRobotsTxt", false) {
+        snap.has_robots_txt = true
+        snap.robots_txt_valid = c_bool2(root, "robots_txt_valid", "robotsTxtValid", true)
+    }
+
+    // Merge embedded performance / observer timing if present
+    if opt_field_ok(root, "perf") is .Some(perf_obj) {
+        let perf_raw = raw_cursor_str(perf_obj)
+        snap.trace = parse_perf_metrics_json(perf_raw, snap.trace)
+    } else {
+        snap.trace = parse_perf_metrics_json(payload, snap.trace)
+    }
+
+    snap
+}
+
+priv fn norm_cdp_resource_type(raw: str, url: str, mime: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "document" { return "document" }
+    if low == "stylesheet" { return "stylesheet" }
+    if low == "script" { return "script" }
+    if low == "image" { return "image" }
+    if low == "font" { return "font" }
+    if low == "xhr" || low == "fetch" { return "fetch" }
+    let m = std.text.ascii_lower_str(mime.trim())
+    if !m.is_empty() {
+        if m.contains("text/html") || m.contains("xhtml") { return "document" }
+        if m.contains("text/css") { return "stylesheet" }
+        if m.contains("javascript") || m.contains("ecmascript") { return "script" }
+        if m.starts_with("font/") || m.contains("woff") { return "font" }
+        if m.starts_with("image/") { return "image" }
+    }
+    let u = std.text.ascii_lower_str(url)
+    if u.contains(".woff2") || u.contains(".woff") || u.contains(".ttf") || u.contains(".otf") { return "font" }
+    if u.contains(".css") { return "stylesheet" }
+    if u.contains(".js") { return "script" }
+    if u.contains(".png") || u.contains(".jpg") || u.contains(".jpeg") || u.contains(".webp") || u.contains(".avif") || u.contains(".gif") || u.contains(".svg") { return "image" }
+    "other"
+}
+
+/// Merges exact wire-level CDP Network.loadingFinished byte counts, ResourceTiming,
+/// connection/initiator/redirect metadata, Log.entryAdded errors, and Audits.issueAdded issues into a PageSnapshot.
+pub fn merge_pharos_cdp_capture(cdp_json: str, mut snap: pharos_core.PageSnapshot) {
+    let trimmed = cdp_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" { return }
+    let root = std.json.Cursor.new(trimmed)
+    if (try root.kind()).ok() != .Some(.Object) { return }
+
+    let page_origin = url_origin(snap.final_url)
+    let main_frame_id = c_str(root, "mainFrameId", "")
+
+    // 1. Merge exact wire-level CDP Network records & Lantern timing/connection metadata into snap.requests
+    if opt_field_ok(root, "requests") is .Some(arr) && (try arr.kind()).ok() == .Some(.Array) {
+        // Index existing requests by URL for O(1) update
+        let url_idx: Map<str, u64> = Map.new()
+        let doc_start_ts: f64 = 0.0
+        for i in 0..snap.requests.len() {
+            let u = snap.requests[i].url
+            if !u.is_empty() && !url_idx.contains(u) {
+                url_idx.insert(u.clone(), i)
+            }
+        }
+
+        // First pass: find earliest document startTs for relative timeline and fallback mainFrameId
+        let iter0 = arr
+        while next_elem_ok(mut iter0) is .Some(el) {
+            if (try el.kind()).ok() != .Some(.Object) { continue }
+            let st = c_f64(el, "startTs", 0.0)
+            if st > 0.0 && (doc_start_ts == 0.0 || st < doc_start_ts) {
+                doc_start_ts = st
+            }
+            if main_frame_id.is_empty() {
+                let raw_t = std.text.ascii_lower_str(c_str(el, "type", ""))
+                if raw_t == "document" {
+                    let fid = c_str(el, "frameId", "")
+                    if !fid.is_empty() { main_frame_id = fid }
+                }
+            }
+        }
+
+        let iter = arr
+        while next_elem_ok(mut iter) is .Some(el) {
+            if (try el.kind()).ok() != .Some(.Object) { continue }
+            let url = c_str(el, "url", "")
+            if url.is_empty() || url.starts_with("data:") || url.ends_with("/robots.txt") { continue }
+            let req_id = c_str(el, "requestId", "")
+            let mime = c_str(el, "mimeType", "")
+            let xfer = c_u64(el, "transferSize", 0)
+            let res_size = c_u64(el, "resourceSize", 0)
+            let status = c_u64(el, "status", 0)
+            let proto = c_str(el, "protocol", "")
+            let rtype = norm_cdp_resource_type(c_str(el, "type", ""), url, mime)
+            let start_ts = c_f64(el, "startTs", 0.0)
+            let resp_ts = c_f64(el, "responseTs", start_ts)
+            let end_ts = c_f64(el, "endTs", resp_ts)
+            let init_url = c_str(el, "initiatorUrl", "")
+            let init_type = c_str(el, "initiatorType", "")
+            let prio = c_str(el, "priority", "")
+            let conn_id = c_str(el, "connectionId", "")
+            let conn_reused = c_bool(el, "connectionReused", false)
+            let send_start_ms = c_f64(el, "sendStartMs", 0.0)
+            let recv_hdr_ms = c_f64(el, "receiveHeadersMs", 0.0)
+            let dns_start_ms = c_f64(el, "dnsStartMs", -1.0)
+            let dns_end_ms = c_f64(el, "dnsEndMs", -1.0)
+            let connect_start_ms = c_f64(el, "connectStartMs", -1.0)
+            let connect_end_ms = c_f64(el, "connectEndMs", -1.0)
+            let ssl_start_ms = c_f64(el, "sslStartMs", -1.0)
+            let ssl_end_ms = c_f64(el, "sslEndMs", -1.0)
+            let redir_src = c_str(el, "redirectSourceUrl", "")
+            let frame_id = c_str(el, "frameId", "")
+            let failed = c_bool(el, "failed", false)
+            let finished = c_bool(el, "finished", !failed) && !failed
+            let is_main_frame = if opt_field_ok(el, "isMainFrame").is_some() {
+                c_bool(el, "isMainFrame", true)
+            } else {
+                main_frame_id.is_empty() || frame_id.is_empty() || frame_id == main_frame_id
+            }
+
+            let is_text_res = rtype == "document" || rtype == "stylesheet" || rtype == "script"
+            let is_vh_css = rtype == "stylesheet" && (prio == "VeryHigh" || prio == "Highest")
+            let is_redir_hop = req_id.contains(":redir:")
+
+            // Compute consistent relative timeline in ms from earliest document startTs
+            let has_rel_ts = doc_start_ts > 0.0 && start_ts >= doc_start_ts
+            let rel_start: f64 = if has_rel_ts { (start_ts - doc_start_ts) * 1000.0 } else { 0.0 }
+            let rel_resp_raw: f64 = if doc_start_ts > 0.0 && resp_ts >= doc_start_ts { (resp_ts - doc_start_ts) * 1000.0 } else { rel_start }
+            let rel_resp: f64 = if rel_resp_raw >= rel_start { rel_resp_raw } else { rel_start }
+            let rel_end_raw: f64 = if doc_start_ts > 0.0 && end_ts >= doc_start_ts { (end_ts - doc_start_ts) * 1000.0 } else { rel_resp }
+            let rel_end: f64 = if rel_end_raw >= rel_resp { rel_end_raw } else { rel_resp }
+
+            if !is_redir_hop && url_idx.lookup(url) is .Some(idx) {
+                if xfer > 0 {
+                    snap.requests[idx].transfer_bytes = xfer
+                }
+                if res_size > 0 {
+                    snap.requests[idx].decoded_bytes = res_size
+                } else if xfer > 0 {
+                    // Replace duration-based fallback decoded_bytes estimates when wire transferSize is known
+                    let dec = snap.requests[idx].decoded_bytes
+                    let bloated = (is_text_res && dec > xfer * 8) || (!is_text_res && dec > xfer * 2)
+                    if dec < xfer || bloated {
+                        snap.requests[idx].decoded_bytes = if is_text_res { xfer * 3 } else { xfer }
+                    }
+                }
+                if status > 0 && (snap.requests[idx].status_code == 0 || (snap.requests[idx].status_code == 200 && status != 200)) {
+                    snap.requests[idx].status_code = status
+                }
+                if !proto.is_empty() && snap.requests[idx].protocol.is_empty() {
+                    snap.requests[idx].protocol = proto
+                }
+                if !mime.is_empty() {
+                    snap.requests[idx].mime_type = mime
+                }
+                if rtype != "other" && (snap.requests[idx].resource_type == "other" || snap.requests[idx].resource_type.is_empty()) {
+                    snap.requests[idx].resource_type = rtype.clone()
+                }
+                if has_rel_ts {
+                    snap.requests[idx].start_ms = rel_start
+                    snap.requests[idx].response_start_ms = rel_resp
+                    snap.requests[idx].end_ms = rel_end
+                }
+                // Preserve real multi-hop CDP initiator chain (CSS @import, JS module/chunk chains, font CSS parent)
+                if !init_url.is_empty() && init_url != url {
+                    snap.requests[idx].initiator_url = init_url.clone()
+                }
+                if !init_type.is_empty() {
+                    snap.requests[idx].initiator_type = init_type
+                }
+                if !prio.is_empty() {
+                    snap.requests[idx].priority = prio.clone()
+                }
+                if is_vh_css || (snap.requests[idx].resource_type == "stylesheet" && (prio == "VeryHigh" || prio == "Highest")) {
+                    snap.requests[idx].is_render_blocking = true
+                }
+                if !req_id.is_empty() { snap.requests[idx].request_id = req_id }
+                if !conn_id.is_empty() { snap.requests[idx].connection_id = conn_id }
+                snap.requests[idx].connection_reused = conn_reused
+                snap.requests[idx].send_start_ms = send_start_ms
+                snap.requests[idx].receive_headers_ms = recv_hdr_ms
+                snap.requests[idx].dns_start_ms = dns_start_ms
+                snap.requests[idx].dns_end_ms = dns_end_ms
+                snap.requests[idx].connect_start_ms = connect_start_ms
+                snap.requests[idx].connect_end_ms = connect_end_ms
+                snap.requests[idx].ssl_start_ms = ssl_start_ms
+                snap.requests[idx].ssl_end_ms = ssl_end_ms
+                if !redir_src.is_empty() { snap.requests[idx].redirect_source_url = redir_src }
+                if !frame_id.is_empty() { snap.requests[idx].frame_id = frame_id }
+                snap.requests[idx].is_main_frame = is_main_frame
+                snap.requests[idx].finished = finished
+            } else if xfer > 0 || res_size > 0 || status >= 300 || (status > 0 && finished) {
+                let r_origin = url_origin(url)
+                let new_idx = snap.requests.len()
+                if !is_redir_hop && !url_idx.contains(url) {
+                    url_idx.insert(url.clone(), new_idx)
+                }
+                let eff_status: u64 = if status > 0 { status } else if failed { 0 } else { 200 }
+                let dec_bytes: u64 = if res_size > 0 {
+                    res_size
+                } else if is_text_res {
+                    xfer * 3
+                } else {
+                    xfer
+                }
+                snap.requests.push(pharos_core.NetworkRequest {
+                    url: url.clone()
+                    status_code: eff_status
+                    mime_type: mime
+                    resource_type: rtype
+                    protocol: proto
+                    start_ms: rel_start
+                    response_start_ms: rel_resp
+                    end_ms: rel_end
+                    transfer_bytes: xfer
+                    decoded_bytes: dec_bytes
+                    is_render_blocking: is_vh_css
+                    is_third_party: !page_origin.is_empty() && !r_origin.is_empty() && r_origin != page_origin
+                    is_https: url.starts_with("https://")
+                    cache_max_age_sec: -1
+                    content_encoding: ""
+                    initiator_url: init_url
+                    priority: prio
+                    request_id: req_id
+                    connection_id: conn_id
+                    connection_reused: conn_reused
+                    send_start_ms: send_start_ms
+                    receive_headers_ms: recv_hdr_ms
+                    dns_start_ms: dns_start_ms
+                    dns_end_ms: dns_end_ms
+                    connect_start_ms: connect_start_ms
+                    connect_end_ms: connect_end_ms
+                    ssl_start_ms: ssl_start_ms
+                    ssl_end_ms: ssl_end_ms
+                    initiator_type: init_type
+                    redirect_source_url: redir_src
+                    frame_id: frame_id
+                    is_main_frame: is_main_frame
+                    finished: finished
+                })
+            }
+        }
+    }
+
+    // 2. Merge DevTools Log.entryAdded console errors (network 403/404, CSP, CORS, security)
+    let log_errs = c_str_vec2(root, "consoleErrors", "console_errors")
+    for raw_e in log_errs {
+        let parts = raw_e.split("|")
+        let src = if parts.len() > 0 { parts[0].clone() } else { "browser" }
+        let url = if parts.len() > 1 { parts[1].clone() } else { "" }
+        let txt = if parts.len() > 2 { parts[2].clone() } else { raw_e.clone() }
+        if !txt.is_empty() && snap.console_issues.len() < 50 {
+            snap.console_issues.push(pharos_core.ConsoleIssue {
+                source: src
+                level: "error"
+                text: txt
+                url: url
+            })
+        }
+    }
+
+    // 3. Merge DevTools Audits.issueAdded deprecations, ThirdPartyPhaseout cookies & inspector issues
+    let tp_cookie_issues = c_u64_2(root, "thirdPartyCookieIssues", "third_party_cookie_issues", 0)
+    if tp_cookie_issues > snap.third_party_cookies {
+        snap.third_party_cookies = tp_cookie_issues
+    }
+    let deps = c_str_vec(root, "deprecations")
+    for d in deps {
+        if !snap.deprecations.contains(d) {
+            snap.deprecations.push(d.clone())
+        }
+    }
+    let issues = c_str_vec2(root, "inspectorIssues", "inspector_issues")
+    for iss in issues {
+        // Match official Google Lighthouse inspector-issues allowlist (ignore GenericIssue, QuirksModeIssue, etc.)
+        let is_lh_issue = iss == "ContentSecurityPolicyIssue" ||
+            iss == "MixedContentIssue" ||
+            iss == "BlockedByResponseIssue" ||
+            iss == "SharedArrayBufferIssue" ||
+            iss == "CorsIssue" ||
+            iss == "AttributionReportingIssue" ||
+            iss == "BounceTrackingIssue" ||
+            (iss == "CookieIssue" && snap.third_party_cookies > 0)
+        if !is_lh_issue { continue }
+        if !snap.inspector_issues.contains(iss) {
+            snap.inspector_issues.push(iss.clone())
+        }
+    }
+}

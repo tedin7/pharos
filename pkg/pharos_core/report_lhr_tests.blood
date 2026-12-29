@@ -1,0 +1,375 @@
+namespace pharos_core
+
+fn sample_lhr_report() -> AuditReport {
+    AuditReport {
+        pharos_version: "0.1.0"
+        lighthouse_compat_version: "12.3.0"
+        requested_url: "https://example.com/"
+        final_url: "https://www.example.com/"
+        fetch_time_iso: "2026-12-29T00:00:00Z"
+        form_factor: .Mobile
+        categories: [
+            CategoryScore {
+                id: .Performance
+                title: "Performance"
+                score: 0.87
+                passed: 1
+                failed: 0
+                warnings: 1
+                not_applicable: 0
+            }
+            CategoryScore {
+                id: .Accessibility
+                title: "Accessibility"
+                score: 0.92
+                passed: 1
+                failed: 0
+                warnings: 0
+                not_applicable: 0
+            }
+            CategoryScore {
+                id: .BestPractices
+                title: "Best Practices"
+                score: 1.0
+                passed: 1
+                failed: 0
+                warnings: 0
+                not_applicable: 0
+            }
+            CategoryScore {
+                id: .Seo
+                title: "SEO"
+                score: 0.45
+                passed: 0
+                failed: 1
+                warnings: 0
+                not_applicable: 1
+            }
+        ]
+        audits: [
+            AuditResult {
+                id: "largest-contentful-paint"
+                title: "Largest Contentful Paint"
+                description: "Marks the time at which the largest text or image is painted."
+                category: .Performance
+                weight: 25
+                display_mode: .Numeric
+                outcome: .Scored { score: 0.78 }
+                numeric_value: 2850.5
+                numeric_unit: "millisecond"
+                display_value: "2.9 s"
+                findings: [
+                    AuditFinding {
+                        label: "img.hero"
+                        detail: "<img class=\"hero\" src=\"/hero.jpg\">"
+                        value: "2850 ms"
+                    }
+                ]
+            }
+            AuditResult {
+                id: "first-contentful-paint"
+                title: "First Contentful Paint"
+                description: "First Contentful Paint marks the time at which the first text or image is painted."
+                category: .Performance
+                weight: 10
+                display_mode: .Numeric
+                outcome: .Scored { score: 0.96 }
+                numeric_value: 1120.0
+                numeric_unit: "millisecond"
+                display_value: "1.1 s"
+                findings: []
+            }
+            AuditResult {
+                id: "image-alt"
+                title: "Image elements have [alt] attributes"
+                description: "Informative elements should aim for short, descriptive alternate text."
+                category: .Accessibility
+                weight: 10
+                display_mode: .Binary
+                outcome: .Scored { score: 1.0 }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: ""
+                findings: []
+            }
+            AuditResult {
+                id: "is-on-https"
+                title: "Uses HTTPS"
+                description: "All sites should be protected with HTTPS."
+                category: .BestPractices
+                weight: 5
+                display_mode: .Binary
+                outcome: .Scored { score: 1.0 }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: ""
+                findings: []
+            }
+            AuditResult {
+                id: "meta-description"
+                title: "Document does not have a meta description"
+                description: "Meta descriptions may be included in search results."
+                category: .Seo
+                weight: 10
+                display_mode: .Binary
+                outcome: .Scored { score: 0.0 }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: "Missing <meta name=\"description\">"
+                findings: [
+                    AuditFinding {
+                        label: "head"
+                        detail: "Line 1\nLine 2\t\"quoted\" & \\slash"
+                        value: "0 chars"
+                    }
+                ]
+            }
+            AuditResult {
+                id: "hreflang"
+                title: "Document has a valid hreflang"
+                description: "hreflang links tell crawlers what language you are using."
+                category: .Seo
+                weight: 0
+                display_mode: .NotApplicable
+                outcome: .NotApplicable
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: ""
+                findings: []
+            }
+        ]
+        elapsed_ms: 412.5
+    }
+}
+
+test "encode_lhr_json produces valid LHR v12/13 structure" {
+    let r = sample_lhr_report()
+    let json = encode_lhr_json(r)
+    let raw = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(raw)
+
+    assert cur.field("lighthouseVersion")?.as_str()? == "12.3.0"
+    assert cur.field("userAgent")?.as_str()? == "Pharos/0.1.0"
+    assert cur.field("requestedUrl")?.as_str()? == "https://example.com/"
+    assert cur.field("finalDisplayedUrl")?.as_str()? == "https://www.example.com/"
+    assert cur.field("fetchTime")?.as_str()? == "2026-12-29T00:00:00Z"
+    assert cur.field("configSettings")?.field("formFactor")?.as_str()? == "mobile"
+
+    let cats = cur.field("categories")?
+    assert cats.field("performance")?.field("id")?.as_str()? == "performance"
+    assert cats.field("performance")?.field("title")?.as_str()? == "Performance"
+    assert cats.field("accessibility")?.field("id")?.as_str()? == "accessibility"
+    assert cats.field("best-practices")?.field("id")?.as_str()? == "best-practices"
+    assert cats.field("seo")?.field("id")?.as_str()? == "seo"
+
+    let audits = cur.field("audits")?
+    let lcp = audits.field("largest-contentful-paint")?
+    assert lcp.field("scoreDisplayMode")?.as_str()? == "numeric"
+    assert lcp.field("numericUnit")?.as_str()? == "millisecond"
+    assert lcp.field("displayValue")?.as_str()? == "2.9 s"
+
+    let hreflang = audits.field("hreflang")?
+    assert hreflang.field("score")?.kind()? == .Null
+    assert hreflang.field("scoreDisplayMode")?.as_str()? == "notApplicable"
+}
+
+test "encode_lhr_json -> parse_lhr_summary roundtrip preserves categories audits and special chars" {
+    let orig = sample_lhr_report()
+    let json = encode_lhr_json(orig)
+    let parsed = parse_lhr_summary(json)?
+
+    assert parsed.pharos_version == "0.1.0"
+    assert parsed.lighthouse_compat_version == "12.3.0"
+    assert parsed.requested_url == "https://example.com/"
+    assert parsed.final_url == "https://www.example.com/"
+    assert parsed.fetch_time_iso == "2026-12-29T00:00:00Z"
+    assert parsed.form_factor == .Mobile
+    assert parsed.elapsed_ms == 412.5
+    assert parsed.categories.len() == 4
+    assert parsed.audits.len() == 6
+
+    // Verify category scores and counts
+    assert parsed.categories[0].id == .Performance
+    assert (parsed.categories[0].score - 0.87).abs() < 0.0001
+    assert parsed.categories[0].passed == 1
+    assert parsed.categories[0].warnings == 1
+
+    assert parsed.categories[3].id == .Seo
+    assert parsed.categories[3].failed == 1
+    assert parsed.categories[3].not_applicable == 1
+
+    // Verify special-character escaping survived roundtrip
+    let found_meta: bool = false
+    for i in 0..parsed.audits.len() {
+        let a = parsed.audits[i]
+        if a.id == "meta-description" {
+            found_meta = true
+            assert a.category == .Seo
+            assert a.weight == 10
+            assert a.display_value == "Missing <meta name=\"description\">"
+            assert a.findings.len() == 1
+            assert a.findings[0].detail == "Line 1\nLine 2\t\"quoted\" & \\slash"
+        }
+    }
+    assert found_meta
+}
+
+test "parse_lhr_summary parses external Google Lighthouse v12 LHR JSON" {
+    let lh_json = """
+{
+  "lighthouseVersion": "12.2.1",
+  "userAgent": "Mozilla/5.0 (Linux; Android 11; moto g power) Chrome/130.0.0.0",
+  "requestedUrl": "https://app.example.org/",
+  "finalDisplayedUrl": "https://app.example.org/",
+  "fetchTime": "2026-12-28T14:30:00.000Z",
+  "timing": { "total": 6234.5 },
+  "configSettings": { "formFactor": "desktop" },
+  "categories": {
+    "performance": {
+      "id": "performance",
+      "title": "Performance",
+      "score": 0.94,
+      "auditRefs": [
+        { "id": "largest-contentful-paint", "weight": 25 },
+        { "id": "render-blocking-resources", "weight": 0 }
+      ]
+    },
+    "seo": {
+      "id": "seo",
+      "title": "SEO",
+      "score": 1,
+      "auditRefs": [
+        { "id": "document-title", "weight": 1 }
+      ]
+    }
+  },
+  "audits": {
+    "largest-contentful-paint": {
+      "id": "largest-contentful-paint",
+      "title": "Largest Contentful Paint",
+      "description": "LCP description",
+      "score": 0.91,
+      "scoreDisplayMode": "numeric",
+      "numericValue": 1450.2,
+      "numericUnit": "millisecond",
+      "displayValue": "1.5 s"
+    },
+    "render-blocking-resources": {
+      "id": "render-blocking-resources",
+      "title": "Eliminate render-blocking resources",
+      "description": "Resources are blocking the first paint.",
+      "score": 0.55,
+      "scoreDisplayMode": "metricSavings",
+      "displayValue": "Potential savings of 180 ms",
+      "details": {
+        "type": "opportunity",
+        "items": [
+          { "url": "https://app.example.org/app.css", "wastedMs": 180 }
+        ]
+      }
+    },
+    "document-title": {
+      "id": "document-title",
+      "title": "Document has a <title> element",
+      "description": "The title gives screen reader users an overview.",
+      "score": 1,
+      "scoreDisplayMode": "binary"
+    }
+  }
+}
+"""
+    let parsed = parse_lhr_summary(lh_json)?
+    assert parsed.lighthouse_compat_version == "12.2.1"
+    assert parsed.pharos_version == "external"
+    assert parsed.form_factor == .Desktop
+    assert parsed.final_url == "https://app.example.org/"
+    assert (parsed.elapsed_ms - 6234.5).abs() < 0.01
+    assert parsed.categories.len() == 2
+    assert parsed.audits.len() == 3
+
+    let found_rb: bool = false
+    for i in 0..parsed.audits.len() {
+        let a = parsed.audits[i]
+        if a.id == "render-blocking-resources" {
+            found_rb = true
+            assert a.category == .Performance
+            assert a.display_mode == .Numeric
+            assert a.findings.len() == 1
+            assert a.findings[0].label == "https://app.example.org/app.css"
+            assert a.findings[0].value == "180 ms"
+        }
+    }
+    assert found_rb
+}
+
+test "parse_lhr_summary rejects invalid JSON" {
+    let failed: bool = false
+    let _ = parse_lhr_summary("{not valid json") catch {
+        std.json.Bad { .. } => {
+            failed = true
+            AuditReport {
+                pharos_version: ""
+                lighthouse_compat_version: ""
+                requested_url: ""
+                final_url: ""
+                fetch_time_iso: ""
+                form_factor: .Mobile
+                categories: []
+                audits: []
+                elapsed_ms: 0.0
+            }
+        }
+    }
+    assert failed
+}
+
+test "encode_lhr_json handles Error outcomes, NaN scores, and empty defaults safely" {
+    let r = AuditReport {
+        pharos_version: ""
+        lighthouse_compat_version: ""
+        requested_url: "https://edge.test/"
+        final_url: "https://edge.test/"
+        fetch_time_iso: "2026-12-29T00:00:00Z"
+        form_factor: .Desktop
+        categories: [
+            CategoryScore {
+                id: .Performance
+                title: "Performance"
+                score: std.f64.NAN
+                passed: 0
+                failed: 1
+                warnings: 0
+                not_applicable: 0
+            }
+        ]
+        audits: [
+            AuditResult {
+                id: "broken-audit"
+                title: "Broken Audit"
+                description: "Simulates an error."
+                category: .Performance
+                weight: 10
+                display_mode: .Error
+                outcome: .Error { message: "CDP timeout" }
+                numeric_value: std.f64.INFINITY
+                numeric_unit: "millisecond"
+                display_value: ""
+                findings: []
+            }
+        ]
+        elapsed_ms: 50.0
+    }
+    let json = encode_lhr_json(r)
+    let parsed = parse_lhr_summary(json)?
+    assert parsed.pharos_version == "0.1.0"
+    assert parsed.lighthouse_compat_version == "12.3.0"
+    assert parsed.form_factor == .Desktop
+    assert parsed.categories.len() == 1
+    assert parsed.categories[0].score == 0.0
+    assert parsed.audits.len() == 1
+    assert parsed.audits[0].display_mode == .Error
+    match parsed.audits[0].outcome {
+        .Error { message } => assert message == "CDP timeout"
+        _ => assert false
+    }
+}

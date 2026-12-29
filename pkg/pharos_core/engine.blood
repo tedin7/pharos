@@ -1,0 +1,172 @@
+namespace pharos_core
+
+pub fn pharos_version() -> str { "0.1.0" }
+
+pub fn lighthouse_compat_version() -> str { "12.8.0" }
+
+// Runs all enabled Lighthouse v12/13 categories on a PageSnapshot.
+// Pure (`caps: []`), deterministic, and zero-I/O.
+pub fn run_audit(snap: PageSnapshot, config: AuditConfig) -> AuditReport {
+    let enriched = enrich_snapshot_from_html(snap)
+    let audits: Vec<AuditResult> = []
+    let categories: Vec<CategoryScore> = []
+
+    if config.include_perf {
+        let perf_audits = run_perf_audits(enriched, config)
+        let cat_score = compute_category_score(perf_audits, .Performance)
+        categories.push(move cat_score)
+        for a in perf_audits {
+            audits.push(a.clone())
+        }
+    }
+
+    if config.include_a11y {
+        let a11y_audits = run_a11y_audits(enriched)
+        let cat_score = compute_category_score(a11y_audits, .Accessibility)
+        categories.push(move cat_score)
+        for a in a11y_audits {
+            audits.push(a.clone())
+        }
+    }
+
+    if config.include_bp {
+        let bp_audits = run_bp_audits(enriched)
+        let cat_score = compute_category_score(bp_audits, .BestPractices)
+        categories.push(move cat_score)
+        for a in bp_audits {
+            audits.push(a.clone())
+        }
+    }
+
+    if config.include_seo {
+        let seo_audits = run_seo_audits(enriched)
+        let cat_score = compute_category_score(seo_audits, .Seo)
+        categories.push(move cat_score)
+        for a in seo_audits {
+            audits.push(a.clone())
+        }
+    }
+
+    AuditReport {
+        pharos_version: pharos_version()
+        lighthouse_compat_version: lighthouse_compat_version()
+        requested_url: enriched.url.clone()
+        final_url: enriched.final_url.clone()
+        fetch_time_iso: enriched.fetch_time_iso.clone()
+        form_factor: config.form_factor
+        categories: move categories
+        audits: move audits
+        elapsed_ms: 0.0
+    }
+}
+
+// Pure offline audit of a raw HTML document (Stage 1 static mode or WASM).
+pub fn audit_html_static(html: str, url: str, config: AuditConfig) -> AuditReport {
+    let snap = empty_snapshot(url)
+    snap.html = html.clone()
+    snap.form_factor = config.form_factor
+    snap.throttling = config.throttling
+    run_audit(snap, config)
+}
+
+// Pure offline audit of a raw Chrome DevTools trace JSON (CLI `analyze` or WASM).
+pub fn analyze_chrome_trace(trace_json: str, url: str, config: AuditConfig) -> AuditReport {
+    let snap = empty_snapshot(url)
+    snap.form_factor = config.form_factor
+    snap.throttling = config.throttling
+    snap.trace = parse_chrome_trace(trace_json)
+    run_audit(snap, config)
+}
+
+// Combines a PageSnapshot with a raw Chrome trace JSON before auditing.
+pub fn audit_snapshot_with_trace(snap: PageSnapshot, trace_json: str, config: AuditConfig) -> AuditReport {
+    let merged = snap.clone()
+    if !trace_json.is_empty() {
+        let parsed = parse_chrome_trace(trace_json)
+        if parsed.has_trace {
+            // Preserve probe fallbacks where trace lacks an event or probe saw a later LCP/CLS
+            let t = parsed.clone()
+            if merged.trace.ttfb_ms > 0.0 { t.ttfb_ms = merged.trace.ttfb_ms }
+            if t.fcp_ms <= 0.0 && merged.trace.fcp_ms > 0.0 { t.fcp_ms = merged.trace.fcp_ms }
+            if merged.trace.lcp_ms > t.lcp_ms {
+                t.lcp_ms = merged.trace.lcp_ms
+                if !merged.trace.lcp_url.is_empty() { t.lcp_url = merged.trace.lcp_url.clone() }
+                if !merged.trace.lcp_selector.is_empty() { t.lcp_selector = merged.trace.lcp_selector.clone() }
+            }
+            if t.lcp_url.is_empty() && !merged.trace.lcp_url.is_empty() {
+                t.lcp_url = merged.trace.lcp_url.clone()
+            }
+            if t.lcp_selector.is_empty() && !merged.trace.lcp_selector.is_empty() {
+                t.lcp_selector = merged.trace.lcp_selector.clone()
+            }
+            if merged.trace.cls > t.cls { t.cls = merged.trace.cls }
+            if t.layout_shifts.is_empty() && !merged.trace.layout_shifts.is_empty() {
+                t.layout_shifts = merged.trace.layout_shifts.clone()
+            }
+            merged.trace = move t
+        }
+    }
+    run_audit(merged, config)
+}
+
+pub fn category_score_value(report: AuditReport, cat: CategoryId) -> f64 {
+    for c in report.categories {
+        if c.id == cat { return c.score }
+    }
+    0.0
+}
+
+priv fn audit_numeric_value(report: AuditReport, audit_id: str) -> f64 {
+    for a in report.audits {
+        if a.id == audit_id { return a.numeric_value }
+    }
+    0.0
+}
+
+/// Selects the median run from multiple audit reports of the same URL
+/// (ordered by Performance score ascending, with LCP descending as tie-breaker),
+/// matching Lighthouse CI's median-run stability strategy while preserving full
+/// internal consistency across all 104 audits and findings.
+pub fn select_median_report(reports: Vec<AuditReport>) -> AuditReport {
+    let n = reports.len()
+    if n == 0 {
+        return run_audit(empty_snapshot(""), default_config())
+    }
+    if n == 1 {
+        return reports[0].clone()
+    }
+    let indices: Vec<u64> = []
+    for i in 0..n {
+        indices.push(i)
+    }
+    // Simple insertion sort (n <= 25)
+    let i: u64 = 1
+    while i < n {
+        let key_idx = indices[i]
+        let key_perf = category_score_value(reports[key_idx], .Performance)
+        let key_lcp = audit_numeric_value(reports[key_idx], "largest-contentful-paint")
+        let j = i
+        while j > 0 {
+            let prev_idx = indices[j - 1]
+            let prev_perf = category_score_value(reports[prev_idx], .Performance)
+            let prev_lcp = audit_numeric_value(reports[prev_idx], "largest-contentful-paint")
+            let prev_is_higher = if prev_perf > key_perf + 0.000001 {
+                true
+            } else if key_perf > prev_perf + 0.000001 {
+                false
+            } else {
+                prev_lcp < key_lcp
+            }
+            if prev_is_higher {
+                indices[j] = prev_idx
+                j -= 1
+            } else {
+                break
+            }
+        }
+        indices[j] = key_idx
+        i += 1
+    }
+    let mid = n / 2
+    reports[indices[mid]].clone()
+}

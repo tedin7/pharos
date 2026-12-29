@@ -1,0 +1,839 @@
+namespace pharos_core
+
+// ---------------------------------------------------------------------------
+// Google Lighthouse 13.9.1 Lantern Page Dependency Graph (Apache 2.0)
+// Ports: BaseNode.js, NetworkNode.js, CPUNode.js, PageDependencyGraph.js
+// Index-based arena DAG (zero reference cycles, ownership-safe Blood 0.0.25)
+// ---------------------------------------------------------------------------
+
+pub const LANTERN_SIGNIFICANT_CPU_DUR_MS: f64 = 10.0
+
+@derive(Copy, Eq)
+pub enum LanternNodeKind {
+    Network
+    Cpu
+}
+
+pub struct LanternGraphNode {
+    pub id: u64
+    pub kind: LanternNodeKind
+    pub is_main_document: bool
+    pub pruned: bool
+    // Network fields
+    pub req_idx: u64
+    pub request_id: str
+    pub url: str
+    pub origin: str
+    pub host: str
+    pub resource_type: str
+    pub protocol: str
+    pub priority: str
+    pub initiator_type: str
+    pub initiator_url: str
+    pub redirect_source_url: str
+    pub frame_id: str
+    pub is_main_frame: bool
+    pub is_https: bool
+    pub is_render_blocking: bool
+    pub from_disk_cache: bool
+    pub is_non_network_protocol: bool
+    pub is_connectionless: bool
+    pub transfer_bytes: f64
+    pub resource_bytes: f64
+    pub finished: bool
+    pub has_redirect_dest: bool
+    // CPU fields
+    pub cpu_idx: u64
+    pub duration_ms: f64
+    pub script_url: str
+    pub did_layout: bool
+    pub did_parse: bool
+    pub did_paint: bool
+    pub did_eval_script: bool
+    pub child_urls: Vec<str>
+    // Common timestamps in milliseconds (nav-relative)
+    pub start_time_ms: f64
+    pub end_time_ms: f64
+    // Arena DAG edges (indices into LanternGraph.nodes)
+    pub deps: Vec<u64>
+    pub dependents: Vec<u64>
+}
+
+pub struct LanternGraph {
+    pub nodes: Vec<LanternGraphNode>
+    pub root_id: u64
+    pub main_doc_id: u64
+    pub network_node_count: u64
+    pub cpu_node_count: u64
+}
+
+pub fn lantern_priority_penalty_ms(prio: str) -> f64 {
+    let low = std.text.ascii_lower_str(prio.trim())
+    if low == "veryhigh" || low == "highest" {
+        return 0.0
+    }
+    if low == "high" {
+        return 250.0
+    }
+    if low == "medium" {
+        return 500.0
+    }
+    if low == "low" {
+        return 1000.0
+    }
+    if low == "verylow" || low == "lowest" {
+        return 2000.0
+    }
+    500.0
+}
+
+pub fn lantern_is_high_or_very_high_prio(prio: str) -> bool {
+    let low = std.text.ascii_lower_str(prio.trim())
+    low == "veryhigh" || low == "highest" || low == "high"
+}
+
+pub fn lantern_is_very_high_prio(prio: str) -> bool {
+    let low = std.text.ascii_lower_str(prio.trim())
+    low == "veryhigh" || low == "highest"
+}
+
+pub fn lantern_is_low_prio(prio: str) -> bool {
+    let low = std.text.ascii_lower_str(prio.trim())
+    low == "low" || low == "verylow" || low == "lowest"
+}
+
+// Exact NetworkNode.hasRenderBlockingPriority semantics, adapted cleanly to
+// Pharos's resolved `is_render_blocking: bool` + `priority` + `resource_type`.
+pub fn lantern_node_has_render_blocking_priority(
+    node: LanternGraphNode,
+    include_high_scripts: bool,
+) -> bool {
+    if node.kind != .Network {
+        return false
+    }
+    if node.is_main_document || node.is_render_blocking {
+        return true
+    }
+    let is_css = lantern_eq_ci(node.resource_type, "stylesheet")
+    let is_js = lantern_eq_ci(node.resource_type, "script")
+    let is_doc = lantern_eq_ci(node.resource_type, "document")
+    if is_css && lantern_is_high_or_very_high_prio(node.priority) {
+        return true
+    }
+    if is_doc && lantern_is_high_or_very_high_prio(node.priority) {
+        return true
+    }
+    if is_js && lantern_is_very_high_prio(node.priority) {
+        return true
+    }
+    if include_high_scripts && is_js && lantern_is_high_or_very_high_prio(node.priority) {
+        return true
+    }
+    false
+}
+
+// Exact CPUNode.getEvaluateScriptURLs semantics (supports both trace child_urls
+// and synthetic/legacy script_url).
+pub fn lantern_cpu_eval_script_urls(node: LanternGraphNode) -> Vec<str> {
+    let urls: Vec<str> = []
+    if node.kind != .Cpu {
+        return urls
+    }
+    if !node.script_url.is_empty() {
+        urls.push(node.script_url.clone())
+    }
+    for i in 0..node.child_urls.len() {
+        let u = node.child_urls[i].clone()
+        if !u.is_empty() && !urls.contains(u) {
+            urls.push(u.clone())
+        }
+    }
+    urls
+}
+
+priv fn is_video_mime(mime: str) -> bool {
+    std.text.ascii_lower_str(mime.trim()).starts_with("video")
+}
+
+priv fn is_linkable_cpu_dependent_type(rtype: str) -> bool {
+    lantern_eq_ci(rtype, "xhr") || lantern_eq_ci(rtype, "fetch") || lantern_eq_ci(rtype, "script")
+}
+
+// Check if `from` can reach `target` by walking dependencies (BaseNode.isDependentOn).
+pub fn lantern_graph_is_dependent_on(nodes: Vec<LanternGraphNode>, from: u64, target: u64) -> bool {
+    let n = nodes.len()
+    if from >= n || target >= n {
+        return false
+    }
+    if from == target {
+        return true
+    }
+    let visited: Vec<bool> = []
+    for _ in 0..n {
+        visited.push(false)
+    }
+    let stack: Vec<u64> = [from]
+    visited[from] = true
+    while !stack.is_empty() {
+        let cur = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let dep_count = nodes[cur].deps.len()
+        for i in 0..dep_count {
+            let d = nodes[cur].deps[i]
+            if d == target {
+                return true
+            }
+            if d < n && !visited[d] {
+                visited[d] = true
+                stack.push(d)
+            }
+        }
+    }
+    false
+}
+
+pub fn lantern_graph_add_edge(mut nodes: Vec<LanternGraphNode>, parent: u64, child: u64) {
+    let n = nodes.len()
+    if parent == child || parent >= n || child >= n {
+        return
+    }
+    if nodes[child].deps.contains(parent) {
+        return
+    }
+    // Reject any edge that would introduce a cycle (parent already depends on child)
+    if lantern_graph_is_dependent_on(nodes, parent, child) {
+        return
+    }
+    nodes[child].deps.push(parent)
+    nodes[parent].dependents.push(child)
+}
+
+pub fn lantern_graph_remove_edge(mut nodes: Vec<LanternGraphNode>, parent: u64, child: u64) {
+    let n = nodes.len()
+    if parent >= n || child >= n {
+        return
+    }
+    let new_deps: Vec<u64> = []
+    for i in 0..nodes[child].deps.len() {
+        let v = nodes[child].deps[i]
+        if v != parent {
+            new_deps.push(v)
+        }
+    }
+    nodes[child].deps = new_deps
+    let new_dependents: Vec<u64> = []
+    for i in 0..nodes[parent].dependents.len() {
+        let v = nodes[parent].dependents[i]
+        if v != child {
+            new_dependents.push(v)
+        }
+    }
+    nodes[parent].dependents = new_dependents
+}
+
+// Exact PageDependencyGraph.pruneNode: removes node while preserving all
+// dependency -> dependent paths.
+priv fn prune_graph_node(mut nodes: Vec<LanternGraphNode>, node_id: u64) {
+    if node_id >= nodes.len() {
+        return
+    }
+    let deps_copy = nodes[node_id].deps.clone()
+    let dependents_copy = nodes[node_id].dependents.clone()
+    for i in 0..deps_copy.len() {
+        let dep = deps_copy[i]
+        lantern_graph_remove_edge(mut nodes, dep, node_id)
+        for j in 0..dependents_copy.len() {
+            let child = dependents_copy[j]
+            lantern_graph_add_edge(mut nodes, dep, child)
+        }
+    }
+    for j in 0..dependents_copy.len() {
+        let child = dependents_copy[j]
+        lantern_graph_remove_edge(mut nodes, node_id, child)
+    }
+    nodes[node_id].pruned = true
+}
+
+// Explicit 3-color DFS cycle detection and back-edge removal so the arena
+// graph is guaranteed a strict DAG under all possible inputs.
+pub fn lantern_graph_remove_cycles(mut graph: LanternGraph) {
+    let n = graph.nodes.len()
+    if n == 0 {
+        return
+    }
+    // 0 = unvisited, 1 = on current DFS stack, 2 = finished
+    let color: Vec<u64> = []
+    for _ in 0..n {
+        color.push(0)
+    }
+
+    for start in 0..n {
+        if color[start] != 0 || graph.nodes[start].pruned {
+            continue
+        }
+        let stack_node: Vec<u64> = [start]
+        let stack_next: Vec<u64> = [0]
+        color[start] = 1
+
+        while !stack_node.is_empty() {
+            let top = stack_node.len() - 1
+            let u = stack_node[top]
+            let ei = stack_next[top]
+            let deg = graph.nodes[u].dependents.len()
+            if ei < deg {
+                let v = graph.nodes[u].dependents[ei]
+                stack_next[top] = ei + 1
+                if v < n {
+                    if color[v] == 1 {
+                        // Back-edge u -> v closes a cycle: remove it
+                        lantern_graph_remove_edge(mut graph.nodes, u, v)
+                        // Adjust index since dependents shrank by 1
+                        if stack_next[top] > 0 {
+                            stack_next[top] = stack_next[top] - 1
+                        }
+                    } else if color[v] == 0 && !graph.nodes[v].pruned {
+                        color[v] = 1
+                        stack_node.push(v)
+                        stack_next.push(0)
+                    }
+                }
+            } else {
+                color[u] = 2
+                stack_node.truncate(top)
+                stack_next.truncate(top)
+            }
+        }
+    }
+}
+
+pub fn lantern_graph_has_cycle(graph: LanternGraph) -> bool {
+    let n = graph.nodes.len()
+    if n == 0 {
+        return false
+    }
+    let color: Vec<u64> = []
+    for _ in 0..n {
+        color.push(0)
+    }
+    for start in 0..n {
+        if color[start] != 0 || graph.nodes[start].pruned {
+            continue
+        }
+        let stack_node: Vec<u64> = [start]
+        let stack_next: Vec<u64> = [0]
+        color[start] = 1
+        while !stack_node.is_empty() {
+            let top = stack_node.len() - 1
+            let u = stack_node[top]
+            let ei = stack_next[top]
+            let deg = graph.nodes[u].dependents.len()
+            if ei < deg {
+                let v = graph.nodes[u].dependents[ei]
+                stack_next[top] = ei + 1
+                if v < n {
+                    if color[v] == 1 {
+                        return true
+                    } else if color[v] == 0 && !graph.nodes[v].pruned {
+                        color[v] = 1
+                        stack_node.push(v)
+                        stack_next.push(0)
+                    }
+                }
+            } else {
+                color[u] = 2
+                stack_node.truncate(top)
+                stack_next.truncate(top)
+            }
+        }
+    }
+    false
+}
+
+// Expand a subgraph mask by walking backwards through all dependencies to the root
+// (exact BaseNode.cloneWithRelationships ancestor-closure semantics).
+pub fn lantern_graph_close_ancestors(graph: LanternGraph, raw_mask: Vec<bool>) -> Vec<bool> {
+    let n = graph.nodes.len()
+    let out: Vec<bool> = []
+    for i in 0..n {
+        let keep = if i < raw_mask.len() { raw_mask[i] && !graph.nodes[i].pruned } else { false }
+        out.push(keep)
+    }
+    if graph.root_id < n && !graph.nodes[graph.root_id].pruned {
+        out[graph.root_id] = true
+    }
+    let stack: Vec<u64> = []
+    for i in 0..n {
+        if out[i] {
+            stack.push(i)
+        }
+    }
+    while !stack.is_empty() {
+        let cur = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let dep_len = graph.nodes[cur].deps.len()
+        for j in 0..dep_len {
+            let d = graph.nodes[cur].deps[j]
+            if d < n && !out[d] && !graph.nodes[d].pruned {
+                out[d] = true
+                stack.push(d)
+            }
+        }
+    }
+    out
+}
+
+priv fn find_net_nodes_by_url(nodes: Vec<LanternGraphNode>, net_count: u64, url: str) -> Vec<u64> {
+    let matches: Vec<u64> = []
+    if url.is_empty() {
+        return matches
+    }
+    let stripped = lantern_strip_url_hash(url)
+    for i in 0..net_count {
+        let u = nodes[i].url.clone()
+        if u == url || lantern_strip_url_hash(u) == stripped {
+            matches.push(i)
+        }
+    }
+    matches
+}
+
+priv fn effective_req_priority(r: NetworkRequest, is_main_doc: bool) -> str {
+    if is_main_doc {
+        return "VeryHigh"
+    }
+    if !r.priority.is_empty() {
+        return r.priority.clone()
+    }
+    if r.is_render_blocking || lantern_eq_ci(r.resource_type, "stylesheet") {
+        return "VeryHigh"
+    }
+    if lantern_eq_ci(r.resource_type, "script") || lantern_eq_ci(r.resource_type, "font") {
+        return "High"
+    }
+    "Medium"
+}
+
+// Build the full PageDependencyGraph from NetworkRequests + LongTasks.
+pub fn lantern_build_page_dependency_graph(
+    requests: Vec<NetworkRequest>,
+    cpu_tasks: Vec<LongTask>,
+    observed_fcp_ms: f64,
+) -> LanternGraph {
+    let nodes: Vec<LanternGraphNode> = []
+    let id_to_node: Map<str, u64> = Map.new()
+
+    // 1. Create NetworkNodes (filtering video/* and data:/blob:/extension URLs)
+    for ri in 0..requests.len() {
+        let r = requests[ri]
+        if is_video_mime(r.mime_type) {
+            continue
+        }
+        let sc = lantern_url_scheme(r.url)
+        if lantern_is_non_network_scheme(sc) || lantern_is_non_network_scheme(r.protocol) {
+            continue
+        }
+        // Skip clearly failed/aborted subresources with 0 bytes
+        let is_doc = lantern_eq_ci(r.resource_type, "document")
+        if !is_doc && !r.finished && r.transfer_bytes == 0 && r.status_code == 0 {
+            continue
+        }
+
+        let nid = nodes.len()
+        let base_rid = if !r.request_id.is_empty() {
+            r.request_id.clone()
+        } else {
+            "req_$ri"
+        }
+        let uniq_rid = base_rid.clone()
+        while id_to_node.contains(uniq_rid) {
+            uniq_rid.push(":duplicate")
+        }
+        id_to_node.insert(uniq_rid.clone(), nid)
+
+        let orig = url_origin(r.url)
+        let host = lantern_url_host(r.url)
+        let is_non_net = lantern_is_non_network_scheme(sc)
+            || lantern_is_non_network_scheme(r.protocol)
+            || orig.is_empty()
+            || orig.starts_with("chrome-extension:")
+        let end_t = if r.end_ms >= r.start_ms && r.end_ms > 0.0 {
+            r.end_ms
+        } else if r.response_start_ms > r.start_ms {
+            r.response_start_ms
+        } else {
+            r.start_ms
+        }
+        let res_bytes = if r.decoded_bytes > 0 { r.decoded_bytes.to_f64() } else { r.transfer_bytes.to_f64() }
+
+        nodes.push(LanternGraphNode {
+            id: nid
+            kind: .Network
+            is_main_document: false
+            pruned: false
+            req_idx: ri
+            request_id: uniq_rid
+            url: r.url.clone()
+            origin: orig
+            host: host
+            resource_type: r.resource_type.clone()
+            protocol: r.protocol.clone()
+            priority: effective_req_priority(r, false)
+            initiator_type: r.initiator_type.clone()
+            initiator_url: r.initiator_url.clone()
+            redirect_source_url: r.redirect_source_url.clone()
+            frame_id: r.frame_id.clone()
+            is_main_frame: r.is_main_frame
+            is_https: lantern_is_tls_request(r)
+            is_render_blocking: r.is_render_blocking
+            from_disk_cache: false
+            is_non_network_protocol: is_non_net
+            is_connectionless: is_non_net
+            transfer_bytes: r.transfer_bytes.to_f64()
+            resource_bytes: res_bytes
+            finished: r.finished
+            has_redirect_dest: false
+            cpu_idx: 0
+            duration_ms: 0.0
+            script_url: ""
+            did_layout: false
+            did_parse: false
+            did_paint: false
+            did_eval_script: false
+            child_urls: []
+            start_time_ms: r.start_ms
+            end_time_ms: end_t
+            deps: []
+            dependents: []
+        })
+    }
+
+    let net_count = nodes.len()
+    if net_count == 0 {
+        return LanternGraph {
+            nodes: nodes
+            root_id: 0
+            main_doc_id: 0
+            network_node_count: 0
+            cpu_node_count: 0
+        }
+    }
+
+    // 2. Identify main_doc_id (final non-redirect main-frame Document) and root_id
+    let main_doc_id: u64 = 0
+    let found_main_doc = false
+    for i in 0..net_count {
+        let ri = nodes[i].req_idx
+        let r = requests[ri]
+        let is_redir = r.status_code >= 300 && r.status_code < 400
+        if lantern_eq_ci(r.resource_type, "document") && r.is_main_frame {
+            if !found_main_doc || !is_redir {
+                main_doc_id = i
+                if !is_redir {
+                    found_main_doc = true
+                }
+            }
+        }
+    }
+    if !found_main_doc {
+        for i in 0..net_count {
+            let ri = nodes[i].req_idx
+            let r = requests[ri]
+            let is_redir = r.status_code >= 300 && r.status_code < 400
+            if lantern_eq_ci(r.resource_type, "document") {
+                if !found_main_doc || !is_redir {
+                    main_doc_id = i
+                    if !is_redir {
+                        found_main_doc = true
+                    }
+                }
+            }
+        }
+    }
+
+    nodes[main_doc_id].is_main_document = true
+    nodes[main_doc_id].priority = "VeryHigh"
+
+    // Resolve root_id by following redirect_source_url backwards from main_doc_id
+    let root_id: u64 = main_doc_id
+    let redir_visited: Set<u64> = Set.new()
+    let _ = redir_visited.insert(root_id)
+    let hops: u64 = 0
+    while hops < 20 {
+        let cur_ri = nodes[root_id].req_idx
+        let src_url = requests[cur_ri].redirect_source_url.clone()
+        if src_url.is_empty() {
+            break
+        }
+        let cands = find_net_nodes_by_url(nodes, net_count, src_url)
+        let prev_id: i64 = -1
+        for k in 0..cands.len() {
+            let c = cands[k]
+            if c != root_id && !redir_visited.contains(c) && nodes[c].start_time_ms <= nodes[root_id].start_time_ms + 5.0 {
+                prev_id = c.to_i64()
+                break
+            }
+        }
+        if prev_id < 0 {
+            break
+        }
+        root_id = prev_id.to_u64()
+        let _ = redir_visited.insert(root_id)
+        hops += 1
+    }
+
+    // 3. Link NetworkNode -> NetworkNode edges (redirects + initiator_url + fallback)
+    for i in 0..net_count {
+        let ri = nodes[i].req_idx
+        let r = requests[ri]
+
+        // 3a. Redirect chain edges via redirect_source_url
+        if !r.redirect_source_url.is_empty() {
+            let cands = find_net_nodes_by_url(nodes, net_count, r.redirect_source_url)
+            let best_src: i64 = -1
+            for k in 0..cands.len() {
+                let c = cands[k]
+                if c != i && nodes[c].start_time_ms <= nodes[i].start_time_ms + 5.0 {
+                    best_src = c.to_i64()
+                    break
+                }
+            }
+            if best_src >= 0 {
+                let src_u = best_src.to_u64()
+                nodes[src_u].has_redirect_dest = true
+                lantern_graph_add_edge(mut nodes, src_u, i)
+            }
+        }
+
+        if i == root_id {
+            continue
+        }
+
+        // 3b. Initiator URL edges (PageDependencyGraph.linkNetworkNodes)
+        let linked = false
+        if !r.initiator_url.is_empty() {
+            let cands = find_net_nodes_by_url(nodes, net_count, r.initiator_url)
+            if cands.len() == 1 {
+                let p_id = cands[0]
+                if p_id != i && nodes[p_id].start_time_ms <= nodes[i].start_time_ms + 5.0 {
+                    lantern_graph_add_edge(mut nodes, p_id, i)
+                    linked = true
+                }
+            } else if cands.len() > 1 {
+                let best_p: i64 = -1
+                let best_start: f64 = -1.0
+                for k in 0..cands.len() {
+                    let c = cands[k]
+                    if c != i && nodes[c].start_time_ms <= nodes[i].start_time_ms + 5.0 {
+                        if best_p < 0 || nodes[c].start_time_ms > best_start {
+                            best_p = c.to_i64()
+                            best_start = nodes[c].start_time_ms
+                        }
+                    }
+                }
+                if best_p >= 0 {
+                    lantern_graph_add_edge(mut nodes, best_p.to_u64(), i)
+                    linked = true
+                }
+            }
+        }
+
+        // 3c. Fallback to main_doc_id (or root_id for main_doc_id itself)
+        if !linked && nodes[i].deps.is_empty() {
+            if i == main_doc_id {
+                if root_id != main_doc_id {
+                    lantern_graph_add_edge(mut nodes, root_id, main_doc_id)
+                }
+            } else {
+                lantern_graph_add_edge(mut nodes, main_doc_id, i)
+            }
+        }
+    }
+
+    // 4. Create CPUNodes from cpu_tasks
+    let cpu_count = cpu_tasks.len()
+    for ci in 0..cpu_count {
+        let lt = cpu_tasks[ci]
+        let nid = nodes.len()
+        nodes.push(LanternGraphNode {
+            id: nid
+            kind: .Cpu
+            is_main_document: false
+            pruned: false
+            req_idx: 0
+            request_id: "cpu_$ci"
+            url: ""
+            origin: ""
+            host: ""
+            resource_type: ""
+            protocol: ""
+            priority: ""
+            initiator_type: ""
+            initiator_url: ""
+            redirect_source_url: ""
+            frame_id: ""
+            is_main_frame: true
+            is_https: false
+            is_render_blocking: false
+            from_disk_cache: false
+            is_non_network_protocol: false
+            is_connectionless: false
+            transfer_bytes: 0.0
+            resource_bytes: 0.0
+            finished: true
+            has_redirect_dest: false
+            cpu_idx: ci
+            duration_ms: std.f64.max(0.0, lt.duration_ms)
+            script_url: lt.script_url.clone()
+            did_layout: lt.did_layout
+            did_parse: lt.did_parse
+            did_paint: lt.did_paint
+            did_eval_script: lt.did_eval_script
+            child_urls: lt.child_urls.clone()
+            start_time_ms: lt.start_ms
+            end_time_ms: lt.start_ms + std.f64.max(0.0, lt.duration_ms)
+            deps: []
+            dependents: []
+        })
+    }
+
+    // 5. Link CPUNodes to parent NetworkNodes (exact PageDependencyGraph.linkCPUNodes)
+    for ci in 0..cpu_count {
+        let cid = net_count + ci
+        let cpu_start = nodes[cid].start_time_ms
+        let urls = lantern_cpu_eval_script_urls(nodes[cid])
+
+        for ui in 0..urls.len() {
+            let u = urls[ui].clone()
+            let cands = find_net_nodes_by_url(nodes, net_count, u)
+            let best_cand: i64 = -1
+            let best_dist: f64 = std.f64.INFINITY
+            for k in 0..cands.len() {
+                let cand = cands[k]
+                // Request starting after CPU task cannot be its dependency
+                if nodes[cand].start_time_ms > cpu_start + 5.0 {
+                    continue
+                }
+                // Allow up to -100ms overlap (script eval can start slightly before end)
+                let dist = cpu_start - nodes[cand].end_time_ms
+                if dist >= -100.0 && dist < best_dist {
+                    best_dist = dist
+                    best_cand = cand.to_i64()
+                }
+            }
+            if best_cand >= 0 {
+                lantern_graph_add_edge(mut nodes, best_cand.to_u64(), cid)
+            }
+        }
+
+        // Fallback when no explicit URL dependency matched
+        if nodes[cid].deps.is_empty() {
+            let linked_cpu = false
+            let is_dom_work = nodes[cid].did_parse || nodes[cid].did_layout || nodes[cid].did_paint
+            if !is_dom_work && observed_fcp_ms > 0.0 && cpu_start > observed_fcp_ms {
+                let best_s: i64 = -1
+                let best_end: f64 = -1.0
+                for ni in 0..net_count {
+                    if lantern_eq_ci(nodes[ni].resource_type, "script")
+                        && nodes[ni].end_time_ms > 0.0
+                        && nodes[ni].end_time_ms <= cpu_start + 5.0
+                    {
+                        if nodes[ni].end_time_ms > best_end {
+                            best_end = nodes[ni].end_time_ms
+                            best_s = ni.to_i64()
+                        }
+                    }
+                }
+                if best_s >= 0 {
+                    lantern_graph_add_edge(mut nodes, best_s.to_u64(), cid)
+                    linked_cpu = true
+                }
+            }
+            if !linked_cpu {
+                lantern_graph_add_edge(mut nodes, main_doc_id, cid)
+            }
+        }
+    }
+
+    // 6. Link script-initiated XHR/Fetch/Script NetworkNodes to their initiating CPUNode
+    // (exact PageDependencyGraph.addDependentNetworkRequest semantics)
+    for ni in 0..net_count {
+        if ni == root_id || ni == main_doc_id {
+            continue
+        }
+        if !lantern_eq_ci(nodes[ni].initiator_type, "script") {
+            continue
+        }
+        if !is_linkable_cpu_dependent_type(nodes[ni].resource_type) {
+            continue
+        }
+        let ini_url = nodes[ni].initiator_url.clone()
+        if ini_url.is_empty() {
+            continue
+        }
+        let net_start = nodes[ni].start_time_ms
+        let best_cpu: i64 = -1
+        let best_cpu_start: f64 = -1.0
+        for ci in 0..cpu_count {
+            let cid = net_count + ci
+            if nodes[cid].start_time_ms >= net_start {
+                continue
+            }
+            if nodes[cid].end_time_ms + 50.0 < net_start {
+                continue
+            }
+            let eval_urls = lantern_cpu_eval_script_urls(nodes[cid])
+            let matched = false
+            for k in 0..eval_urls.len() {
+                if lantern_urls_equal_no_hash(eval_urls[k], ini_url) {
+                    matched = true
+                    break
+                }
+            }
+            if matched && (best_cpu < 0 || nodes[cid].start_time_ms > best_cpu_start) {
+                best_cpu = cid.to_i64()
+                best_cpu_start = nodes[cid].start_time_ms
+            }
+        }
+        if best_cpu >= 0 {
+            lantern_graph_add_edge(mut nodes, best_cpu.to_u64(), ni)
+        }
+    }
+
+    // 7. Prune short (<10ms) non-first ParseHTML/Layout/Paint CPU nodes
+    // (exact PageDependencyGraph.linkCPUNodes second pass)
+    let found_first_layout = false
+    let found_first_paint = false
+    let found_first_parse = false
+    for ci in 0..cpu_count {
+        let cid = net_count + ci
+        let is_first = false
+        if !found_first_layout && nodes[cid].did_layout {
+            found_first_layout = true
+            is_first = true
+        }
+        if !found_first_paint && nodes[cid].did_paint {
+            found_first_paint = true
+            is_first = true
+        }
+        if !found_first_parse && nodes[cid].did_parse {
+            found_first_parse = true
+            is_first = true
+        }
+        if is_first || nodes[cid].duration_ms >= LANTERN_SIGNIFICANT_CPU_DUR_MS {
+            continue
+        }
+        if nodes[cid].deps.len() == 1 || nodes[cid].dependents.len() <= 1 {
+            prune_graph_node(mut nodes, cid)
+        }
+    }
+
+    let graph = LanternGraph {
+        nodes: nodes
+        root_id: root_id
+        main_doc_id: main_doc_id
+        network_node_count: net_count
+        cpu_node_count: cpu_count
+    }
+    lantern_graph_remove_cycles(mut graph)
+    graph
+}

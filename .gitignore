@@ -1,0 +1,9 @@
+.blood/
+bin/
+target/
+out/
+dist/
+node_modules/
+*.wasm
+bench/results/*.json
+bench/results/*.html

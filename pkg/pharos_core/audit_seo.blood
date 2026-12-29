@@ -1,0 +1,775 @@
+namespace pharos_core
+
+// 16 SEO audits (Lighthouse v12/13): Crawling & Indexing (8) + Content & Metadata (8).
+
+pub fn find_header_ci(headers: Vec<HeaderEntry>, name_lower: str) -> Option<str> {
+    let i: u64 = 0
+    while i < headers.len() {
+        if ascii_lower(headers[i].name.trim()) == name_lower {
+            return .Some(headers[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn directive_blocks_indexing(raw: str) -> bool {
+    let low = ascii_lower(raw)
+    if low.is_empty() {
+        return false
+    }
+    // Split on commas and whitespace
+    let commas = low.split(",")
+    let i: u64 = 0
+    while i < commas.len() {
+        let part = commas[i].trim()
+        // Handle bot-scoped directives like "googlebot: noindex"
+        let sub = try {
+            let cp = part.find(":")?
+            slice_str(part, cp + 1, part.len()).trim()
+        } catch {
+            NotFound => part.clone()
+        }
+        let toks = sub.split(" ")
+        let j: u64 = 0
+        while j < toks.len() {
+            let t = toks[j].trim()
+            if t == "noindex" || t == "none" {
+                return true
+            }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_valid_http_url(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() || t.contains(" ") || t.contains("\t") || t.contains("\n") {
+        return false
+    }
+    let low = ascii_lower(t)
+    let rest = if low.starts_with("https://") {
+        slice_str(low, 8, low.len())
+    } else if low.starts_with("http://") {
+        slice_str(low, 7, low.len())
+    } else {
+        return false
+    }
+    if rest.is_empty() {
+        return false
+    }
+    let host_end = try {
+        rest.find("/")?
+    } catch {
+        NotFound => rest.len()
+    }
+    let host = slice_str(rest, 0, host_end)
+    !host.is_empty() && (host.contains(".") || host == "localhost" || host.starts_with("localhost:"))
+}
+
+priv fn normalize_link_text(raw: str) -> str {
+    let t = ascii_lower(collapse_ws(raw))
+    let end = t.len()
+    while end > 0 {
+        let b = t.byte(end - 1)
+        if b == 46 || b == 33 || b == 58 || b == 62 || b == 63 || b == 32 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    slice_str(t, 0, end)
+}
+
+priv fn split_http_origin_and_path(raw: str) -> (str, str) {
+    let low = ascii_lower(raw.trim())
+    let scheme_len: u64 = if low.starts_with("https://") {
+        8
+    } else if low.starts_with("http://") {
+        7
+    } else {
+        return ("", "")
+    }
+    let rest = slice_str(low, scheme_len, low.len())
+    let slash_pos = try {
+        rest.find("/")?
+    } catch {
+        NotFound => rest.len()
+    }
+    let origin = slice_str(low, 0, scheme_len + slash_pos)
+    let raw_path = if slash_pos < rest.len() {
+        slice_str(rest, slash_pos, rest.len())
+    } else {
+        "/"
+    }
+    let q_pos = try {
+        raw_path.find("?")?
+    } catch {
+        NotFound => raw_path.len()
+    }
+    let h_pos = try {
+        raw_path.find("#")?
+    } catch {
+        NotFound => raw_path.len()
+    }
+    let path_end = if q_pos < h_pos { q_pos } else { h_pos }
+    let path = slice_str(raw_path, 0, path_end)
+    (origin, if path.is_empty() { "/" } else { path })
+}
+
+priv fn strip_url_fragment(raw: str) -> str {
+    let t = raw.trim()
+    let hp = try {
+        t.find("#")?
+    } catch {
+        NotFound => t.len()
+    }
+    slice_str(t, 0, hp)
+}
+
+priv fn seo_elem_attr(el: ElementCheckInfo, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < el.attrs.len() {
+        if el.attrs[i].name == key {
+            return .Some(el.attrs[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_generic_link_text(norm: str) -> bool {
+    // Exact Lighthouse 13.9.1 English nonDescriptiveLinkTexts blocklist
+    let blocklist = "|click here|click this|go|here|information|learn more|more|more info|more information|right here|read more|see more|start|this|"
+    blocklist.contains("|$norm|")
+}
+
+priv fn validate_json_ld_block(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Some("Empty JSON-LD script block")
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let c1 = std.json.Cursor.new(bytes)
+    let kind_res: Result<std.json.Kind, str> = try {
+        let k = c1.kind()?
+        c1.skip_value()?
+        if !c1.at_end() {
+            .Err("Trailing tokens after JSON-LD root value")
+        } else {
+            .Ok(k)
+        }
+    } catch {
+        std.json.Bad { at, expected, .. } => .Err("Malformed JSON-LD at byte $at (expected $expected)")
+    }
+    let kind = match kind_res {
+        .Ok(k) => k
+        .Err(msg) => return .Some(msg)
+    }
+    if kind != .Object && kind != .Array {
+        return .Some("JSON-LD root must be a JSON object or array")
+    }
+    if kind == .Object {
+        let c2 = std.json.Cursor.new(bytes)
+        let has_schema_keys = try {
+            let has_ctx = c2.get_field("@context")?.is_some()
+            let has_type = c2.get_field("@type")?.is_some()
+            let has_graph = c2.get_field("@graph")?.is_some()
+            has_ctx && (has_type || has_graph)
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if !has_schema_keys {
+            return .Some("JSON-LD object missing @context or @type/@graph")
+        }
+    }
+    .None
+}
+
+// =========================================================================
+// Main entry: 16 SEO Audits
+// =========================================================================
+
+pub fn run_seo_audits(snap: PageSnapshot) -> Vec<AuditResult> {
+    let results: Vec<AuditResult> = []
+    let dom = snap.dom
+
+    // --- GROUP 1: Crawling & Indexing (8 audits) ---
+
+    // 1. is-crawlable (weight 4 — matches Google Lighthouse v12/13 official weight)
+    {
+        let findings: Vec<AuditFinding> = []
+        if directive_blocks_indexing(dom.meta_robots) {
+            findings.push(AuditFinding {
+                label: "<meta name=\"robots\">"
+                detail: "Meta robots directive blocks search indexing"
+                value: dom.meta_robots.clone()
+            })
+        }
+        if find_header_ci(snap.headers, "x-robots-tag") is .Some(xrt) {
+            if directive_blocks_indexing(xrt) {
+                findings.push(AuditFinding {
+                    label: "X-Robots-Tag"
+                    detail: "HTTP header blocks search indexing"
+                    value: xrt
+                })
+            }
+        }
+        let passed = findings.is_empty()
+        results.push(make_binary_audit(
+            "is-crawlable",
+            "Page isn't blocked from indexing",
+            "Search engines are unable to include your pages in search results if they don't have permission to crawl them.",
+            .Seo,
+            4,
+            passed,
+            if passed { "" } else { "Blocked from indexing" },
+            findings,
+        ))
+    }
+
+    // 2. robots-txt (weight 1 — NotApplicable when no /robots.txt exists, matching Lighthouse v13)
+    {
+        if !snap.has_robots_txt {
+            results.push(make_na_audit(
+                "robots-txt",
+                "robots.txt is valid",
+                "If your robots.txt file is malformed, crawlers may not be able to understand how you want your website to be crawled or indexed.",
+                .Seo,
+                1,
+            ))
+        } else {
+            let passed = snap.robots_txt_valid
+            let findings: Vec<AuditFinding> = []
+            if !passed {
+                findings.push(AuditFinding {
+                    label: "/robots.txt"
+                    detail: "robots.txt contains syntax errors"
+                    value: "invalid"
+                })
+            }
+            results.push(make_binary_audit(
+                "robots-txt",
+                "robots.txt is valid",
+                "If your robots.txt file is malformed, crawlers may not be able to understand how you want your website to be crawled or indexed.",
+                .Seo,
+                1,
+                passed,
+                if passed { "" } else { "Invalid robots.txt" },
+                findings,
+            ))
+        }
+    }
+
+    // 3. http-status-code (weight 1)
+    {
+        let passed = snap.status_code >= 200 && snap.status_code < 400
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: snap.final_url.clone()
+                detail: "Unsuccessful HTTP status code"
+                value: "${snap.status_code}"
+            })
+        }
+        results.push(make_binary_audit(
+            "http-status-code",
+            "Page has successful HTTP status code",
+            "Pages with unsuccessful HTTP status codes may not be indexed properly.",
+            .Seo,
+            1,
+            passed,
+            if passed { "" } else { "HTTP ${snap.status_code}" },
+            findings,
+        ))
+    }
+
+    // 4. canonical (weight 1)
+    {
+        let canon = dom.canonical_url.trim()
+        if canon.is_empty() {
+            results.push(make_na_audit(
+                "canonical",
+                "Document has a valid rel=canonical",
+                "Canonical links suggest which URL to show in search results.",
+                .Seo,
+                1,
+            ))
+        } else {
+            let findings: Vec<AuditFinding> = []
+            if !is_valid_http_url(canon) {
+                findings.push(AuditFinding {
+                    label: "<link rel=\"canonical\">"
+                    detail: "Canonical URL must be a valid absolute http(s) URL"
+                    value: canon.clone()
+                })
+            } else {
+                // Match Lighthouse canonical.js: canonical pointing to domain root "/" from a non-root page fails
+                let (c_origin, c_path) = split_http_origin_and_path(canon)
+                let (f_origin, f_path) = split_http_origin_and_path(snap.final_url)
+                if !c_origin.is_empty() && c_origin == f_origin && c_path == "/" && !f_path.is_empty() && f_path != "/" {
+                    findings.push(AuditFinding {
+                        label: "<link rel=\"canonical\">"
+                        detail: "Points to the domain's root URL (the homepage), instead of an equivalent page of content"
+                        value: canon.clone()
+                    })
+                }
+            }
+            let passed = findings.is_empty()
+            results.push(make_binary_audit(
+                "canonical",
+                "Document has a valid rel=canonical",
+                "Canonical links suggest which URL to show in search results.",
+                .Seo,
+                1,
+                passed,
+                if passed { "" } else { "Invalid canonical URL" },
+                findings,
+            ))
+        }
+    }
+
+    // 5. hreflang (weight 1 — matches Lighthouse v12/13: passes when no invalid hreflang present)
+    {
+        if dom.hreflang_entries.is_empty() {
+            results.push(make_binary_audit(
+                "hreflang",
+                "Document has a valid hreflang",
+                "hreflang links tell search engines what version of a page they should list in search results for a given language or region.",
+                .Seo,
+                1,
+                true,
+                "",
+                [],
+            ))
+        } else {
+            let findings: Vec<AuditFinding> = []
+            let i: u64 = 0
+            while i < dom.hreflang_entries.len() {
+                let entry = dom.hreflang_entries[i]
+                let lang_low = ascii_lower(entry.name.trim())
+                let valid_lang = lang_low == "x-default" || is_valid_bcp47(lang_low)
+                if !valid_lang {
+                    findings.push(AuditFinding {
+                        label: "<link rel=\"alternate\" hreflang=\"${entry.name}\">"
+                        detail: "Invalid BCP 47 hreflang code"
+                        value: entry.name.clone()
+                    })
+                }
+                if !is_valid_http_url(entry.value) {
+                    findings.push(AuditFinding {
+                        label: "<link rel=\"alternate\" hreflang=\"${entry.name}\">"
+                        detail: "hreflang link requires a valid absolute URL"
+                        value: entry.value.clone()
+                    })
+                }
+                i += 1
+            }
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} invalid hreflang issue(s)" }
+            results.push(make_binary_audit(
+                "hreflang",
+                "Document has a valid hreflang",
+                "hreflang links tell search engines what version of a page they should list in search results for a given language or region.",
+                .Seo,
+                1,
+                passed,
+                dv,
+                findings,
+            ))
+        }
+    }
+
+    // 6. crawlable-anchors (weight 1)
+    {
+        if dom.links.is_empty() {
+            results.push(make_na_audit(
+                "crawlable-anchors",
+                "Links are crawlable",
+                "Search engines may use href attributes on links to crawl websites.",
+                .Seo,
+                1,
+            ))
+        } else {
+            let findings: Vec<AuditFinding> = []
+            let i: u64 = 0
+            while i < dom.links.len() {
+                let l = dom.links[i]
+                if !l.is_crawlable {
+                    let lbl = if !l.text.is_empty() { l.text.clone() } else { "<a>" }
+                    findings.push(AuditFinding {
+                        label: lbl
+                        detail: "Anchor does not have a crawlable href attribute"
+                        value: if l.href.is_empty() { "(missing href)" } else { l.href.clone() }
+                    })
+                }
+                i += 1
+            }
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} uncrawlable link(s)" }
+            results.push(make_binary_audit(
+                "crawlable-anchors",
+                "Links are crawlable",
+                "Search engines may use href attributes on links to crawl websites.",
+                .Seo,
+                1,
+                passed,
+                dv,
+                findings,
+            ))
+        }
+    }
+
+    // 7. link-text (weight 1 — exact Lighthouse 13.9.1 semantics: visible text only, skip nofollow/mailto/javascript/same-page fragments)
+    {
+        if dom.links.is_empty() {
+            results.push(make_na_audit(
+                "link-text",
+                "Links have descriptive text",
+                "Descriptive link text helps search engines understand your content.",
+                .Seo,
+                1,
+            ))
+        } else {
+            let findings: Vec<AuditFinding> = []
+            let page_no_frag = ascii_lower(strip_url_fragment(snap.final_url))
+            let i: u64 = 0
+            while i < dom.links.len() {
+                let l = dom.links[i]
+                let href_trimmed = l.href.trim()
+                let href_low = ascii_lower(href_trimmed)
+                let rel_low = ascii_lower(l.rel)
+                let is_skip = href_trimmed.is_empty() ||
+                    rel_low.contains("nofollow") ||
+                    href_low.starts_with("javascript:") ||
+                    href_low.starts_with("mailto:") ||
+                    href_low.starts_with("#") ||
+                    (!page_no_frag.is_empty() && ascii_lower(strip_url_fragment(href_trimmed)) == page_no_frag)
+                if !is_skip {
+                    let eff_trimmed = l.text.trim()
+                    if !eff_trimmed.is_empty() {
+                        let norm = normalize_link_text(eff_trimmed)
+                        let eff_low = ascii_lower(eff_trimmed)
+                        let is_raw_url = !eff_trimmed.contains(" ") && !eff_trimmed.contains("\t") && !eff_trimmed.contains("\n") &&
+                            (eff_low.starts_with("http://") || eff_low.starts_with("https://"))
+                        if (!norm.is_empty() && is_generic_link_text(norm)) || is_raw_url {
+                            findings.push(AuditFinding {
+                                label: l.href.clone()
+                                detail: if is_raw_url { "Raw URL used as link text" } else { "Generic non-descriptive link text" }
+                                value: eff_trimmed
+                            })
+                        }
+                    }
+                }
+                i += 1
+            }
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} link(s) with generic text" }
+            results.push(make_binary_audit(
+                "link-text",
+                "Links have descriptive text",
+                "Descriptive link text helps search engines understand your content.",
+                .Seo,
+                1,
+                passed,
+                dv,
+                findings,
+            ))
+        }
+    }
+
+    // 8. sitemap-valid (weight 1)
+    {
+        let passed = snap.sitemap_valid
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "/sitemap.xml"
+                detail: "XML sitemap failed validation"
+                value: "invalid"
+            })
+        }
+        results.push(make_binary_audit(
+            "sitemap-valid",
+            "XML sitemap is valid",
+            "A valid sitemap helps search engines discover and prioritize pages across your site.",
+            .Seo,
+            0,
+            passed,
+            if passed { "" } else { "Invalid sitemap" },
+            findings,
+        ))
+    }
+
+    // --- GROUP 2: Content & Metadata (8 audits) ---
+
+    // 9. document-title (weight 1)
+    {
+        let passed = !dom.title.trim().is_empty()
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "<title>"
+                detail: "Document does not have a <title> element"
+                value: "missing"
+            })
+        }
+        results.push(make_binary_audit(
+            "document-title",
+            "Document has a <title> element",
+            "The title gives screen reader users an overview of the page, and search engine users rely on it heavily to determine if a page is relevant to their search.",
+            .Seo,
+            1,
+            passed,
+            if passed { "" } else { "Missing <title>" },
+            findings,
+        ))
+    }
+
+    // 10. meta-description (weight 1)
+    {
+        let passed = !dom.meta_description.trim().is_empty()
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "<meta name=\"description\">"
+                detail: "Document does not have a meta description"
+                value: "missing"
+            })
+        }
+        results.push(make_binary_audit(
+            "meta-description",
+            "Document has a meta description",
+            "Meta descriptions may be included in search results to concisely summarize page content.",
+            .Seo,
+            1,
+            passed,
+            if passed { "" } else { "Missing meta description" },
+            findings,
+        ))
+    }
+
+    // 11. viewport (weight 1)
+    {
+        let vp = ascii_lower(dom.meta_viewport)
+        let passed = !vp.is_empty() && (vp.contains("width") || vp.contains("initial-scale"))
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "<meta name=\"viewport\">"
+                detail: "Missing viewport meta tag with width or initial-scale"
+                value: if vp.is_empty() { "missing" } else { dom.meta_viewport.clone() }
+            })
+        }
+        results.push(make_binary_audit(
+            "viewport",
+            "Has a <meta name=\"viewport\"> tag with width or initial-scale",
+            "A <meta name=\"viewport\"> not only optimizes your app for mobile screen sizes, but also prevents a 300 millisecond delay to user input.",
+            .Seo,
+            0,
+            passed,
+            if passed { "" } else { "Missing/invalid viewport" },
+            findings,
+        ))
+    }
+
+    // 12. font-size (weight 1)
+    {
+        let passed = dom.small_text_pct <= 40.0
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            let legible = 100.0 - dom.small_text_pct
+            findings.push(AuditFinding {
+                label: "body text"
+                detail: "Too much text is smaller than 12px"
+                value: "$legible% legible"
+            })
+        }
+        results.push(make_binary_audit(
+            "font-size",
+            "Document uses legible font sizes",
+            "Font sizes less than 12px are too small to be legible and require mobile visitors to pinch to zoom in order to read.",
+            .Seo,
+            0,
+            passed,
+            if passed { "" } else { "${dom.small_text_pct}% small text" },
+            findings,
+        ))
+    }
+
+    // 13. tap-targets (weight 1)
+    {
+        if snap.form_factor == .Desktop {
+            results.push(make_na_audit(
+                "tap-targets",
+                "Tap targets are sized appropriately",
+                "Interactive elements like buttons and links should be large enough (48x48px) and have enough space around them to be easy enough to tap without overlapping onto other elements.",
+                .Seo,
+                0,
+            ))
+        } else {
+            let passed = dom.small_tap_targets == 0
+            let findings: Vec<AuditFinding> = []
+            if !passed {
+                findings.push(AuditFinding {
+                    label: "interactive elements"
+                    detail: "Interactive targets smaller than 48x48px detected"
+                    value: "${dom.small_tap_targets} target(s)"
+                })
+            }
+            results.push(make_binary_audit(
+                "tap-targets",
+                "Tap targets are sized appropriately",
+                "Interactive elements like buttons and links should be large enough (48x48px) and have enough space around them to be easy enough to tap without overlapping onto other elements.",
+                .Seo,
+                0,
+                passed,
+                if passed { "" } else { "${dom.small_tap_targets} undersized tap target(s)" },
+                findings,
+            ))
+        }
+    }
+
+    // 14. image-alt (weight 1 — uses live axe-core visibility/role probe when available, falls back to dom.images)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let has_probe_img_alt = false
+        let pi: u64 = 0
+        while pi < dom.elements.len() {
+            let el = dom.elements[pi]
+            if seo_elem_attr(el, "_pharos_img_alt") is .Some(iv) {
+                has_probe_img_alt = true
+                if iv == "pass" {
+                    applicable = true
+                } else if iv == "fail" {
+                    applicable = true
+                    findings.push(AuditFinding {
+                        label: if !el.name.is_empty() { el.name.clone() } else { "<img>" }
+                        detail: "Image missing alt attribute"
+                        value: "missing alt"
+                    })
+                }
+            }
+            pi += 1
+        }
+        if !has_probe_img_alt {
+            applicable = !dom.images.is_empty()
+            let i: u64 = 0
+            while i < dom.images.len() {
+                if !dom.images[i].has_alt {
+                    findings.push(AuditFinding {
+                        label: dom.images[i].src.clone()
+                        detail: "Image missing alt attribute"
+                        value: "missing alt"
+                    })
+                }
+                i += 1
+            }
+        }
+        if !applicable {
+            results.push(make_na_audit(
+                "image-alt",
+                "Image elements have [alt] attributes",
+                "Informative elements should aim for short, descriptive alternate text.",
+                .Seo,
+                1,
+            ))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} image(s) missing alt" }
+            results.push(make_binary_audit(
+                "image-alt",
+                "Image elements have [alt] attributes",
+                "Informative elements should aim for short, descriptive alternate text.",
+                .Seo,
+                1,
+                passed,
+                dv,
+                findings,
+            ))
+        }
+    }
+
+    // 15. structured-data-jsonld (weight 1 when present; NotApplicable when absent)
+    {
+        if dom.json_ld_blocks.is_empty() {
+            results.push(make_na_audit(
+                "structured-data-jsonld",
+                "Structured data (JSON-LD) is valid",
+                "Valid JSON-LD structured data enables rich results in search engines.",
+                .Seo,
+                0,
+            ))
+        } else {
+            let findings: Vec<AuditFinding> = []
+            let i: u64 = 0
+            while i < dom.json_ld_blocks.len() {
+                if validate_json_ld_block(dom.json_ld_blocks[i]) is .Some(err_msg) {
+                    findings.push(AuditFinding {
+                        label: "JSON-LD block #${i + 1}"
+                        detail: err_msg
+                        value: "invalid"
+                    })
+                }
+                i += 1
+            }
+            let passed = findings.is_empty()
+            let dv = if passed { "${dom.json_ld_blocks.len()} valid JSON-LD block(s)" } else { "${findings.len()} invalid JSON-LD block(s)" }
+            results.push(make_binary_audit(
+                "structured-data-jsonld",
+                "Structured data (JSON-LD) is valid",
+                "Valid JSON-LD structured data enables rich results in search engines.",
+                .Seo,
+                0,
+                passed,
+                dv,
+                findings,
+            ))
+        }
+    }
+
+    // 16. open-graph-meta (weight 0, Binary diagnostic)
+    {
+        let has_og_title = false
+        let has_og_desc = false
+        let has_og_image = false
+        let i: u64 = 0
+        while i < dom.og_tags.len() {
+            let k = ascii_lower(dom.og_tags[i].name.trim())
+            let v = dom.og_tags[i].value.trim()
+            if !v.is_empty() {
+                if k == "og:title" { has_og_title = true }
+                if k == "og:description" { has_og_desc = true }
+                if k == "og:image" { has_og_image = true }
+            }
+            i += 1
+        }
+        let findings: Vec<AuditFinding> = []
+        if !has_og_title {
+            findings.push(AuditFinding { label: "og:title", detail: "Missing Open Graph title tag", value: "missing" })
+        }
+        if !has_og_desc {
+            findings.push(AuditFinding { label: "og:description", detail: "Missing Open Graph description tag", value: "missing" })
+        }
+        if !has_og_image {
+            findings.push(AuditFinding { label: "og:image", detail: "Missing Open Graph image tag", value: "missing" })
+        }
+        let passed = has_og_title && (has_og_desc || has_og_image)
+        let dv = if passed { "${dom.og_tags.len()} OG tag(s)" } else { "Incomplete Open Graph metadata" }
+        results.push(make_binary_audit(
+            "open-graph-meta",
+            "Document defines Open Graph social metadata",
+            "Open Graph tags (og:title, og:description, og:image) control how pages appear when shared on social platforms.",
+            .Seo,
+            0,
+            passed,
+            dv,
+            findings,
+        ))
+    }
+
+    results
+}

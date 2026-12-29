@@ -1,0 +1,1273 @@
+namespace pharos_core
+
+struct RawLcpCandidate {
+    ts_us: f64
+    size: f64
+    url: str
+    selector: str
+    candidate_index: u64
+    order: u64
+    pid: i64
+    tid: i64
+    frame_id: str
+    nav_id: str
+}
+
+struct RawNavStart {
+    pid: i64
+    tid: i64
+    ts_us: f64
+    frame_id: str
+    nav_id: str
+    doc_url: str
+    is_main_frame: bool
+}
+
+struct RawFcp {
+    pid: i64
+    tid: i64
+    ts_us: f64
+    frame_id: str
+    nav_id: str
+    is_main_frame: bool
+}
+
+struct RawRunTaskEntry {
+    pid: i64
+    tid: i64
+    ts_us: f64
+    dur_us: f64
+}
+
+struct RawLayoutShift {
+    ts_us: f64
+    score: f64
+    had_recent_input: bool
+    selector: str
+}
+
+@derive(Copy, Eq)
+enum ChildSpanKind {
+    EvalScript
+    Parse
+    Layout
+    Paint
+}
+
+struct RawLongTask {
+    ts_us: f64
+    dur_us: f64
+    script_url: str
+    src_file: str
+    pid: i64
+    tid: i64
+}
+
+struct RawChildSpan {
+    kind: ChildSpanKind
+    pid: i64
+    tid: i64
+    ts_us: f64
+    dur_us: f64
+    url: str
+    script_id: str
+}
+
+struct ParsedArgs {
+    has_score: bool
+    score: f64
+    has_weighted_score: bool
+    weighted_score: f64
+    had_recent_input: bool
+    is_main_frame: bool
+    size: f64
+    url: str
+    script_id: str
+    src_file: str
+    selector: str
+    candidate_index: u64
+    frame_id: str
+    nav_id: str
+    doc_url: str
+}
+
+fn empty_parsed_args() -> ParsedArgs {
+    ParsedArgs {
+        has_score: false
+        score: 0.0
+        has_weighted_score: false
+        weighted_score: 0.0
+        had_recent_input: false
+        is_main_frame: true
+        size: 0.0
+        url: ""
+        script_id: ""
+        src_file: ""
+        selector: ""
+        candidate_index: 0
+        frame_id: ""
+        nav_id: ""
+        doc_url: ""
+    }
+}
+
+fn is_real_page_url(u: str) -> bool {
+    u.starts_with("http://") || u.starts_with("https://")
+}
+
+fn is_blank_url(u: str) -> bool {
+    u.starts_with("about:") || u.starts_with("chrome-error:")
+}
+
+fn raw_key_eq(key: [u8], want: str) -> bool {
+    if key.len() != want.len() {
+        return false
+    }
+    for i in 0..key.len() {
+        if key[i] != want.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn cursor_str_opt(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn parse_data_object(mut obj: std.json.Cursor, mut out: ParsedArgs) {
+    while true {
+        let next = try { obj.next_field()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(f) = next else { break }
+        if raw_key_eq(f.key_raw, "score") {
+            let v = try { f.value.as_f64()? } catch { std.json.Bad { .. } => -1.0 }
+            if v >= 0.0 {
+                out.has_score = true
+                out.score = v
+            }
+        } else if raw_key_eq(f.key_raw, "weighted_score_delta") {
+            let v = try { f.value.as_f64()? } catch { std.json.Bad { .. } => -1.0 }
+            if v >= 0.0 {
+                out.has_weighted_score = true
+                out.weighted_score = v
+            }
+        } else if raw_key_eq(f.key_raw, "had_recent_input") {
+            out.had_recent_input = try { f.value.as_bool()? } catch { std.json.Bad { .. } => out.had_recent_input }
+        } else if raw_key_eq(f.key_raw, "is_main_frame") || raw_key_eq(f.key_raw, "isMainFrame") ||
+            raw_key_eq(f.key_raw, "isLoadingMainFrame") || raw_key_eq(f.key_raw, "isOutermostMainFrame") {
+            let b = try { f.value.as_bool()? } catch { std.json.Bad { .. } => true }
+            if !b {
+                out.is_main_frame = false
+            }
+        } else if raw_key_eq(f.key_raw, "frame") || raw_key_eq(f.key_raw, "frameID") {
+            if cursor_str_opt(f.value) is .Some(s) {
+                if !s.is_empty() && out.frame_id.is_empty() {
+                    out.frame_id = s
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "scriptId") {
+            if out.script_id.is_empty() {
+                if cursor_str_opt(f.value) is .Some(s) {
+                    if !s.is_empty() { out.script_id = s }
+                } else {
+                    let sid_n = try { f.value.as_i64()? } catch { std.json.Bad { .. } => -1 }
+                    if sid_n >= 0 { out.script_id = "$sid_n" }
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "navigationId") {
+            if cursor_str_opt(f.value) is .Some(s) {
+                if !s.is_empty() && out.nav_id.is_empty() {
+                    out.nav_id = s
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "documentLoaderURL") {
+            if cursor_str_opt(f.value) is .Some(s) {
+                if !s.is_empty() && out.doc_url.is_empty() {
+                    out.doc_url = s
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "size") {
+            out.size = try { f.value.as_f64()? } catch { std.json.Bad { .. } => out.size }
+        } else if raw_key_eq(f.key_raw, "url") || raw_key_eq(f.key_raw, "scriptName") ||
+            raw_key_eq(f.key_raw, "styleSheetUrl") || raw_key_eq(f.key_raw, "fileName") {
+            if cursor_str_opt(f.value) is .Some(s) {
+                if !s.is_empty() && out.url.is_empty() {
+                    out.url = s
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "nodeName") || raw_key_eq(f.key_raw, "type") {
+            if cursor_str_opt(f.value) is .Some(s) {
+                if !s.is_empty() && out.selector.is_empty() {
+                    out.selector = s
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "candidateIndex") {
+            out.candidate_index = try { f.value.as_u64()? } catch { std.json.Bad { .. } => out.candidate_index }
+        } else if raw_key_eq(f.key_raw, "impacted_nodes") {
+            let kind = try { f.value.kind()? } catch { std.json.Bad { .. } => .Null }
+            if kind == .Array && out.selector.is_empty() {
+                let arr = f.value
+                let first = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+                if first is .Some(node_c) {
+                    let nk = try { node_c.kind()? } catch { std.json.Bad { .. } => .Null }
+                    if nk == .Object {
+                        let nc = node_c
+                        while true {
+                            let nf = try { nc.next_field()? } catch { std.json.Bad { .. } => { break } }
+                            let .Some(field) = nf else { break }
+                            if raw_key_eq(field.key_raw, "debug_name") {
+                                if cursor_str_opt(field.value) is .Some(dn) {
+                                    if !dn.is_empty() {
+                                        out.selector = dn
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_event_args(mut args_c: std.json.Cursor) -> ParsedArgs {
+    let out = empty_parsed_args()
+    while true {
+        let next = try { args_c.next_field()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(f) = next else { break }
+        if raw_key_eq(f.key_raw, "data") || raw_key_eq(f.key_raw, "beginData") {
+            let dk = try { f.value.kind()? } catch { std.json.Bad { .. } => .Null }
+            if dk == .Object {
+                let dc = f.value
+                parse_data_object(mut dc, mut out)
+            }
+        } else if raw_key_eq(f.key_raw, "score") {
+            let v = try { f.value.as_f64()? } catch { std.json.Bad { .. } => -1.0 }
+            if v >= 0.0 && !out.has_score {
+                out.has_score = true
+                out.score = v
+            }
+        } else if raw_key_eq(f.key_raw, "weighted_score_delta") {
+            let v = try { f.value.as_f64()? } catch { std.json.Bad { .. } => -1.0 }
+            if v >= 0.0 && !out.has_weighted_score {
+                out.has_weighted_score = true
+                out.weighted_score = v
+            }
+        } else if raw_key_eq(f.key_raw, "had_recent_input") {
+            out.had_recent_input = try { f.value.as_bool()? } catch { std.json.Bad { .. } => out.had_recent_input }
+        } else if raw_key_eq(f.key_raw, "is_main_frame") || raw_key_eq(f.key_raw, "isMainFrame") ||
+            raw_key_eq(f.key_raw, "isLoadingMainFrame") || raw_key_eq(f.key_raw, "isOutermostMainFrame") {
+            let b = try { f.value.as_bool()? } catch { std.json.Bad { .. } => true }
+            if !b {
+                out.is_main_frame = false
+            }
+        } else if raw_key_eq(f.key_raw, "frame") || raw_key_eq(f.key_raw, "frameID") {
+            if cursor_str_opt(f.value) is .Some(s) {
+                if !s.is_empty() && out.frame_id.is_empty() {
+                    out.frame_id = s
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "scriptId") {
+            if out.script_id.is_empty() {
+                if cursor_str_opt(f.value) is .Some(s) {
+                    if !s.is_empty() { out.script_id = s }
+                } else {
+                    let sid_n = try { f.value.as_i64()? } catch { std.json.Bad { .. } => -1 }
+                    if sid_n >= 0 { out.script_id = "$sid_n" }
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "navigationId") {
+            if cursor_str_opt(f.value) is .Some(s) {
+                if !s.is_empty() && out.nav_id.is_empty() {
+                    out.nav_id = s
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "documentLoaderURL") {
+            if cursor_str_opt(f.value) is .Some(s) {
+                if !s.is_empty() && out.doc_url.is_empty() {
+                    out.doc_url = s
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "size") {
+            let sz = try { f.value.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+            if out.size == 0.0 {
+                out.size = sz
+            }
+        } else if raw_key_eq(f.key_raw, "url") || raw_key_eq(f.key_raw, "scriptName") ||
+            raw_key_eq(f.key_raw, "styleSheetUrl") || raw_key_eq(f.key_raw, "fileName") {
+            if cursor_str_opt(f.value) is .Some(s) {
+                if !s.is_empty() && out.url.is_empty() {
+                    out.url = s
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "src_file") {
+            if cursor_str_opt(f.value) is .Some(s) {
+                if !s.is_empty() && out.src_file.is_empty() {
+                    out.src_file = s
+                }
+            }
+        } else if raw_key_eq(f.key_raw, "nodeName") || raw_key_eq(f.key_raw, "name") {
+            if cursor_str_opt(f.value) is .Some(s) {
+                if !s.is_empty() && out.selector.is_empty() {
+                    out.selector = s
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_script_eval_event(name: str) -> bool {
+    name == "EvaluateScript" ||
+    name == "v8.evaluateModule" ||
+    name == "FunctionCall" ||
+    name == "EventDispatch" ||
+    name == "TimerFire" ||
+    name == "FireAnimationFrame" ||
+    name == "v8.compile" ||
+    name == "v8.compileModule" ||
+    name == "CompileScript" ||
+    name == "V8.Execute"
+}
+
+fn is_bootup_event(name: str) -> bool {
+    name == "EvaluateScript" ||
+    name == "v8.evaluateModule" ||
+    name == "FunctionCall" ||
+    name == "v8.compile" ||
+    name == "v8.compileModule" ||
+    name == "CompileScript"
+}
+
+fn is_style_layout_event(name: str) -> bool {
+    name == "Layout" ||
+    name == "UpdateLayoutTree" ||
+    name == "RecalculateStyles" ||
+    name == "InvalidateLayout" ||
+    name == "ScheduleStyleRecalculation" ||
+    name == "HitTest"
+}
+
+fn is_paint_composite_event(name: str) -> bool {
+    name == "Paint" ||
+    name == "PaintImage" ||
+    name == "CompositeLayers" ||
+    name == "UpdateLayerTree" ||
+    name == "RasterTask" ||
+    name == "DecodeImage" ||
+    name == "CommitLoad"
+}
+
+fn is_parse_html_event(name: str) -> bool {
+    name == "ParseHTML" || name == "ParseAuthorStyleSheet"
+}
+
+fn is_gc_event(name: str) -> bool {
+    name == "MinorGC" ||
+    name == "MajorGC" ||
+    name == "GCEvent" ||
+    name == "V8.GCScavenger" ||
+    name == "V8.GCCompactor" ||
+    name == "V8.GCIncrementalMarking" ||
+    name == "BlinkGC.AtomicPhase"
+}
+
+fn is_child_eval_script_event(name: str) -> bool {
+    name == "EvaluateScript" ||
+    name == "v8.evaluateModule" ||
+    name == "ModuleEvaluated" ||
+    name == "v8.compile" ||
+    name == "v8.compileModule" ||
+    name == "CompileScript" ||
+    name == "FunctionCall"
+}
+
+fn is_child_layout_event(name: str) -> bool {
+    // Exact Google Lighthouse CPUNode.didPerformLayout() & SpeedIndex.computeLayoutBasedSpeedIndex():
+    // ONLY 'Layout' events trigger layoutTaskMultiplier=0.5 (NOT UpdateLayoutTree / RecalculateStyles!)
+    name == "Layout"
+}
+
+fn is_child_paint_event(name: str) -> bool {
+    name == "Paint" ||
+    name == "CompositeLayers" ||
+    name == "UpdateLayerTree"
+}
+
+fn is_devtools_internal_src(src_file: str) -> bool {
+    if src_file.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(src_file)
+    lower.contains("devtools_session") ||
+    lower.contains("devtools_agent") ||
+    lower.contains("v8_inspector") ||
+    lower.contains("inspector_session") ||
+    lower.contains("inspector_task_runner") ||
+    lower.contains("services/tracing") ||
+    lower.contains("base/trace_event") ||
+    lower.contains("tracing/public") ||
+    lower.contains("trace_log")
+}
+
+fn is_run_task_event(name: str) -> bool {
+    name == "RunTask" || name == "ThreadControllerImpl::RunTask"
+}
+
+// Compute W3C Session Window CLS: max sum over any session window with
+// consecutive gap <= 1000ms and total span <= 5000ms, ignoring had_recent_input shifts.
+pub fn compute_session_window_cls(shifts: Vec<LayoutShiftEntry>) -> f64 {
+    // Collect eligible (ts, val) sorted by start_ms ascending
+    let eligible: Vec<LayoutShiftEntry> = []
+    for i in 0..shifts.len() {
+        let s = shifts[i]
+        if !s.had_recent_input && s.value > 0.0 {
+            eligible.push(s.clone())
+        }
+    }
+    if eligible.is_empty() {
+        return 0.0
+    }
+    // Insertion sort by start_ms ascending
+    for i in 1..eligible.len() {
+        let key = eligible[i].clone()
+        let j = i
+        while j > 0 && eligible[j - 1].start_ms > key.start_ms {
+            eligible[j] = eligible[j - 1].clone()
+            j -= 1
+        }
+        eligible[j] = key
+    }
+
+    let max_cls: f64 = 0.0
+    let win_start = eligible[0].start_ms
+    let prev_ts = eligible[0].start_ms
+    let win_sum = eligible[0].value
+    max_cls = win_sum
+
+    for i in 1..eligible.len() {
+        let ts = eligible[i].start_ms
+        let val = eligible[i].value
+        if (ts - prev_ts) <= 1000.0 && (ts - win_start) <= 5000.0 {
+            win_sum = win_sum + val
+            prev_ts = ts
+        } else {
+            win_start = ts
+            prev_ts = ts
+            win_sum = val
+        }
+        if win_sum > max_cls {
+            max_cls = win_sum
+        }
+    }
+    max_cls
+}
+
+fn sort_long_tasks_by_start(mut tasks: Vec<LongTask>) {
+    for i in 1..tasks.len() {
+        let key = tasks[i].clone()
+        let j = i
+        while j > 0 && tasks[j - 1].start_ms > key.start_ms {
+            tasks[j] = tasks[j - 1].clone()
+            j -= 1
+        }
+        tasks[j] = key
+    }
+}
+
+// Parse Chrome DevTools trace JSON (both {"traceEvents":[...]} and raw [...]) cleanly.
+// Gracefully handles empty, truncated, or malformed input without trapping.
+pub fn parse_chrome_trace(trace_json: str) -> TraceMetrics {
+    if trace_json.is_empty() {
+        return empty_trace()
+    }
+    let raw_bytes = std.bytes.of_str(trace_json)
+    let root = std.json.Cursor.new(raw_bytes)
+    let root_kind = try { root.kind()? } catch { std.json.Bad { .. } => { return empty_trace() } }
+
+    let events_cursor = root
+    if root_kind == .Object {
+        let field_opt = try { root.get_field("traceEvents")? } catch { std.json.Bad { .. } => { return empty_trace() } }
+        let .Some(arr_c) = field_opt else { return empty_trace() }
+        let ak = try { arr_c.kind()? } catch { std.json.Bad { .. } => { return empty_trace() } }
+        if ak != .Array {
+            return empty_trace()
+        }
+        events_cursor = arr_c
+    } else if root_kind != .Array {
+        return empty_trace()
+    }
+
+    let event_count: u64 = 0
+    let has_nav_start = false
+    let nav_start_us: f64 = 0.0
+    let nav_pid: i64 = -1
+    let nav_tid: i64 = -1
+    let main_frame_id = ""
+    let main_nav_id = ""
+    let renderer_pid: i64 = -1
+    let renderer_tid: i64 = -1
+    let nav_starts: Vec<RawNavStart> = []
+    let raw_fcps: Vec<RawFcp> = []
+    let has_any_ts = false
+    let min_ts_us: f64 = 0.0
+
+    let has_fcp = false
+    let fcp_us: f64 = 0.0
+    let fcp_pid: i64 = -1
+    let fcp_tid: i64 = -1
+    let has_fmp = false
+    let fmp_us: f64 = 0.0
+    let has_ttfb = false
+    let ttfb_us: f64 = 0.0
+
+    let lcp_candidates: Vec<RawLcpCandidate> = []
+    let raw_shifts: Vec<RawLayoutShift> = []
+    let raw_viewports: Vec<(f64, str)> = []
+    let raw_tasks: Vec<RawLongTask> = []
+    let raw_child_spans: Vec<RawChildSpan> = []
+    let script_id_to_url: Map<str, str> = Map.new()
+
+    let script_eval_ms: f64 = 0.0
+    let style_layout_ms: f64 = 0.0
+    let paint_ms: f64 = 0.0
+    let parse_html_ms: f64 = 0.0
+    let gc_ms: f64 = 0.0
+    let explicit_other_ms: f64 = 0.0
+    let run_task_entries: Vec<RawRunTaskEntry> = []
+    let bootup_ms: f64 = 0.0
+
+    while true {
+        let elem_opt = try { events_cursor.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(ev_c) = elem_opt else { break }
+        let ek = try { ev_c.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ek != .Object {
+            continue
+        }
+
+        let ev = ev_c
+        let name = ""
+        let ph = ""
+        let has_ts = false
+        let ts_us: f64 = 0.0
+        let dur_us: f64 = 0.0
+        let has_tdur = false
+        let tdur_us: f64 = 0.0
+        let ev_pid: i64 = -1
+        let ev_tid: i64 = -1
+        let args = empty_parsed_args()
+
+        while true {
+            let f_opt = try { ev.next_field()? } catch { std.json.Bad { .. } => { break } }
+            let .Some(f) = f_opt else { break }
+            if raw_key_eq(f.key_raw, "name") {
+                if cursor_str_opt(f.value) is .Some(s) {
+                    name = s
+                }
+            } else if raw_key_eq(f.key_raw, "ph") {
+                if cursor_str_opt(f.value) is .Some(s) {
+                    ph = s
+                }
+            } else if raw_key_eq(f.key_raw, "pid") {
+                ev_pid = try { f.value.as_i64()? } catch { std.json.Bad { .. } => -1 }
+            } else if raw_key_eq(f.key_raw, "tid") {
+                ev_tid = try { f.value.as_i64()? } catch { std.json.Bad { .. } => -1 }
+            } else if raw_key_eq(f.key_raw, "ts") {
+                let parsed_ts = try { f.value.as_f64()? } catch { std.json.Bad { .. } => -1.0 }
+                if parsed_ts >= 0.0 {
+                    ts_us = parsed_ts
+                    has_ts = true
+                }
+            } else if raw_key_eq(f.key_raw, "dur") {
+                let parsed_dur = try { f.value.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+                if parsed_dur > 0.0 {
+                    dur_us = parsed_dur
+                }
+            } else if raw_key_eq(f.key_raw, "tdur") {
+                let parsed_tdur = try { f.value.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+                if parsed_tdur > 0.0 {
+                    tdur_us = parsed_tdur
+                    has_tdur = true
+                }
+            } else if raw_key_eq(f.key_raw, "args") {
+                let ak = try { f.value.kind()? } catch { std.json.Bad { .. } => .Null }
+                if ak == .Object {
+                    let ac = f.value
+                    args = parse_event_args(mut ac)
+                }
+            }
+        }
+
+        if name.is_empty() {
+            continue
+        }
+        event_count += 1
+
+        if ph == "M" && name == "thread_name" && args.selector == "CrRendererMain" {
+            if ev_pid >= 0 { renderer_pid = ev_pid }
+            if ev_tid >= 0 { renderer_tid = ev_tid }
+            continue
+        }
+        if has_ts && ph != "M" {
+            if !has_any_ts || ts_us < min_ts_us {
+                has_any_ts = true
+                min_ts_us = ts_us
+            }
+        }
+
+        if name == "navigationStart" || name == "NavigationStart" {
+            if has_ts {
+                nav_starts.push(RawNavStart {
+                    pid: ev_pid
+                    tid: ev_tid
+                    ts_us: ts_us
+                    frame_id: args.frame_id.clone()
+                    nav_id: args.nav_id.clone()
+                    doc_url: args.doc_url.clone()
+                    is_main_frame: args.is_main_frame
+                })
+            }
+        } else if name == "firstContentfulPaint" {
+            if has_ts {
+                raw_fcps.push(RawFcp {
+                    pid: ev_pid
+                    tid: ev_tid
+                    ts_us: ts_us
+                    frame_id: args.frame_id.clone()
+                    nav_id: args.nav_id.clone()
+                    is_main_frame: args.is_main_frame
+                })
+            }
+        } else if name == "firstMeaningfulPaint" || name == "firstMeaningfulPaintCandidate" {
+            if has_ts && (!has_fmp || name == "firstMeaningfulPaint") {
+                has_fmp = true
+                fmp_us = ts_us
+            }
+        } else if name == "responseStart" || name == "ResourceReceiveResponse" {
+            if has_ts && !has_ttfb {
+                has_ttfb = true
+                ttfb_us = ts_us
+            }
+        } else if name == "largestContentfulPaint::Candidate" {
+            if has_ts && args.is_main_frame {
+                lcp_candidates.push(RawLcpCandidate {
+                    ts_us: ts_us
+                    size: args.size
+                    url: args.url.clone()
+                    selector: args.selector.clone()
+                    candidate_index: args.candidate_index
+                    order: event_count
+                    pid: ev_pid
+                    tid: ev_tid
+                    frame_id: args.frame_id.clone()
+                    nav_id: args.nav_id.clone()
+                })
+            }
+        } else if name == "viewport" {
+            if has_ts {
+                raw_viewports.push((ts_us, args.frame_id.clone()))
+            }
+        } else if name == "ScriptCatchup" {
+            if !args.script_id.is_empty() && !args.url.is_empty() {
+                script_id_to_url.insert(args.script_id.clone(), args.url.clone())
+            }
+        } else if name == "LayoutShift" {
+            if has_ts {
+                let ls_score = if args.is_main_frame && args.has_score {
+                    args.score
+                } else if args.has_weighted_score {
+                    args.weighted_score
+                } else {
+                    0.0
+                }
+                if ls_score > 0.0 {
+                    raw_shifts.push(RawLayoutShift {
+                        ts_us: ts_us
+                        score: ls_score
+                        had_recent_input: args.had_recent_input
+                        selector: args.selector.clone()
+                    })
+                }
+            }
+        }
+
+        if has_ts && (ph == "X" || ph == "B") {
+            if is_child_eval_script_event(name) {
+                // Note: ModuleEvaluated's args.data.url is the document URL; its real module script URL
+                // comes from ScriptCatchup via script_id (matching Lighthouse CPUNode.getEvaluateScriptURLs).
+                if name != "ModuleEvaluated" && !args.script_id.is_empty() && !args.url.is_empty() && !script_id_to_url.contains(args.script_id) {
+                    script_id_to_url.insert(args.script_id.clone(), args.url.clone())
+                }
+                let span_url = if name == "ModuleEvaluated" { "" } else { args.url.clone() }
+                raw_child_spans.push(RawChildSpan {
+                    kind: .EvalScript
+                    pid: ev_pid
+                    tid: ev_tid
+                    ts_us: ts_us
+                    dur_us: dur_us
+                    url: span_url
+                    script_id: args.script_id.clone()
+                })
+            } else if is_parse_html_event(name) {
+                raw_child_spans.push(RawChildSpan {
+                    kind: .Parse
+                    pid: ev_pid
+                    tid: ev_tid
+                    ts_us: ts_us
+                    dur_us: dur_us
+                    url: args.url.clone()
+                    script_id: ""
+                })
+            } else if is_child_layout_event(name) {
+                raw_child_spans.push(RawChildSpan {
+                    kind: .Layout
+                    pid: ev_pid
+                    tid: ev_tid
+                    ts_us: ts_us
+                    dur_us: dur_us
+                    url: ""
+                    script_id: ""
+                })
+            } else if is_child_paint_event(name) {
+                raw_child_spans.push(RawChildSpan {
+                    kind: .Paint
+                    pid: ev_pid
+                    tid: ev_tid
+                    ts_us: ts_us
+                    dur_us: dur_us
+                    url: ""
+                    script_id: ""
+                })
+            }
+        }
+
+        let dur_ms = dur_us / 1000.0
+        if dur_ms > 0.0 {
+            if is_run_task_event(name) {
+                if !is_devtools_internal_src(args.src_file) {
+                    // Match Google Lighthouse main-thread-tasks.js: use wall-clock event.dur (not tdur)
+                    let cpu_dur_us = dur_us
+                    let cpu_dur_ms = cpu_dur_us / 1000.0
+                    if cpu_dur_ms > 0.5 && has_ts {
+                        run_task_entries.push(RawRunTaskEntry {
+                            pid: ev_pid
+                            tid: ev_tid
+                            ts_us: ts_us
+                            dur_us: cpu_dur_us
+                        })
+                    }
+                    // Capture >= 5.0ms host CPU tasks so Lantern PageDependencyGraph sees every
+                    // >= 20ms Mobile task and every ParseHTML/EvaluateScript/Layout task.
+                    if cpu_dur_ms >= 5.0 && has_ts {
+                        raw_tasks.push(RawLongTask {
+                            ts_us: ts_us
+                            dur_us: cpu_dur_us
+                            script_url: args.url.clone()
+                            src_file: args.src_file.clone()
+                            pid: ev_pid
+                            tid: ev_tid
+                        })
+                    }
+                }
+            } else if is_script_eval_event(name) {
+                script_eval_ms = script_eval_ms + dur_ms
+                if is_bootup_event(name) {
+                    bootup_ms = bootup_ms + dur_ms
+                }
+            } else if is_style_layout_event(name) {
+                style_layout_ms = style_layout_ms + dur_ms
+            } else if is_paint_composite_event(name) {
+                paint_ms = paint_ms + dur_ms
+            } else if is_parse_html_event(name) {
+                parse_html_ms = parse_html_ms + dur_ms
+            } else if is_gc_event(name) {
+                gc_ms = gc_ms + dur_ms
+            } else if ph == "X" {
+                explicit_other_ms = explicit_other_ms + dur_ms
+            }
+        }
+    }
+
+    if event_count == 0 {
+        return empty_trace()
+    }
+
+    // Lock onto the outermost main-frame navigation (excluding about:blank and child/OOPIF ad iframes)
+    let lcp_nav_id = ""
+    let lcp_frame_id = ""
+    for i in 0..lcp_candidates.len() {
+        let c = lcp_candidates[i]
+        if !c.nav_id.is_empty() { lcp_nav_id = c.nav_id.clone() }
+        if !c.frame_id.is_empty() { lcp_frame_id = c.frame_id.clone() }
+    }
+
+    if !nav_starts.is_empty() {
+        let picked = false
+        // Priority 1: main-frame navigation matching confirmed main-frame LCP navigationId
+        if !lcp_nav_id.is_empty() {
+            for ni in 0..nav_starts.len() {
+                let ns = nav_starts[ni]
+                if ns.is_main_frame && ns.nav_id == lcp_nav_id {
+                    has_nav_start = true
+                    nav_start_us = ns.ts_us
+                    nav_pid = ns.pid
+                    nav_tid = ns.tid
+                    main_frame_id = ns.frame_id.clone()
+                    main_nav_id = ns.nav_id.clone()
+                    picked = true
+                    break
+                }
+            }
+        }
+        // Priority 2: main-frame navigation matching confirmed main-frame LCP frameId (non-blank)
+        if !picked && !lcp_frame_id.is_empty() {
+            for ni in 0..nav_starts.len() {
+                let ns = nav_starts[ni]
+                if ns.is_main_frame && ns.frame_id == lcp_frame_id && !is_blank_url(ns.doc_url) {
+                    if !picked || ns.ts_us > nav_start_us {
+                        has_nav_start = true
+                        nav_start_us = ns.ts_us
+                        nav_pid = ns.pid
+                        nav_tid = ns.tid
+                        main_frame_id = ns.frame_id.clone()
+                        main_nav_id = ns.nav_id.clone()
+                        picked = true
+                    }
+                }
+            }
+        }
+        // Priority 3: latest outermost main-frame navigation with a real http(s) URL (skips about:blank & all iframes)
+        if !picked {
+            for ni in 0..nav_starts.len() {
+                let ns = nav_starts[ni]
+                if ns.is_main_frame && is_real_page_url(ns.doc_url) {
+                    if !picked || ns.ts_us > nav_start_us {
+                        has_nav_start = true
+                        nav_start_us = ns.ts_us
+                        nav_pid = ns.pid
+                        nav_tid = ns.tid
+                        main_frame_id = ns.frame_id.clone()
+                        main_nav_id = ns.nav_id.clone()
+                        picked = true
+                    }
+                }
+            }
+        }
+        // Priority 4: earliest main-frame non-blank navigation (handles minimal synthetic traces without URLs)
+        if !picked {
+            for ni in 0..nav_starts.len() {
+                let ns = nav_starts[ni]
+                if ns.is_main_frame && !is_blank_url(ns.doc_url) {
+                    if !picked || ns.ts_us < nav_start_us {
+                        has_nav_start = true
+                        nav_start_us = ns.ts_us
+                        nav_pid = ns.pid
+                        nav_tid = ns.tid
+                        main_frame_id = ns.frame_id.clone()
+                        main_nav_id = ns.nav_id.clone()
+                        picked = true
+                    }
+                }
+            }
+        }
+        // Priority 5: absolute fallback to earliest navigationStart
+        if !picked {
+            for ni in 0..nav_starts.len() {
+                let ns = nav_starts[ni]
+                if !picked || ns.ts_us < nav_start_us {
+                    has_nav_start = true
+                    nav_start_us = ns.ts_us
+                    nav_pid = ns.pid
+                    nav_tid = ns.tid
+                    main_frame_id = ns.frame_id.clone()
+                    main_nav_id = ns.nav_id.clone()
+                    picked = true
+                }
+            }
+        }
+    }
+
+    // Select the EARLIEST main-frame firstContentfulPaint (never let a late ad/child iframe steal FCP!)
+    if !raw_fcps.is_empty() {
+        // Priority 1: exact navigationId match
+        if !main_nav_id.is_empty() {
+            for fi in 0..raw_fcps.len() {
+                let f = raw_fcps[fi]
+                if f.nav_id == main_nav_id && (!has_nav_start || f.ts_us >= nav_start_us) {
+                    if !has_fcp || f.ts_us < fcp_us {
+                        has_fcp = true
+                        fcp_us = f.ts_us
+                        fcp_pid = f.pid
+                        fcp_tid = f.tid
+                    }
+                }
+            }
+        }
+        // Priority 2: exact frameId match
+        if !has_fcp && !main_frame_id.is_empty() {
+            for fi in 0..raw_fcps.len() {
+                let f = raw_fcps[fi]
+                if f.frame_id == main_frame_id && (!has_nav_start || f.ts_us >= nav_start_us) {
+                    if !has_fcp || f.ts_us < fcp_us {
+                        has_fcp = true
+                        fcp_us = f.ts_us
+                        fcp_pid = f.pid
+                        fcp_tid = f.tid
+                    }
+                }
+            }
+        }
+        // Priority 3: same renderer pid/tid and main-frame
+        if !has_fcp && nav_pid >= 0 {
+            for fi in 0..raw_fcps.len() {
+                let f = raw_fcps[fi]
+                let pid_ok = f.pid < 0 || f.pid == nav_pid
+                let tid_ok = nav_tid < 0 || f.tid < 0 || f.tid == nav_tid
+                if f.is_main_frame && pid_ok && tid_ok && (!has_nav_start || f.ts_us >= nav_start_us) {
+                    if !has_fcp || f.ts_us < fcp_us {
+                        has_fcp = true
+                        fcp_us = f.ts_us
+                        fcp_pid = f.pid
+                        fcp_tid = f.tid
+                    }
+                }
+            }
+        }
+        // Priority 4: earliest main-frame FCP after nav_start
+        if !has_fcp {
+            for fi in 0..raw_fcps.len() {
+                let f = raw_fcps[fi]
+                if f.is_main_frame && (!has_nav_start || f.ts_us >= nav_start_us) {
+                    if !has_fcp || f.ts_us < fcp_us {
+                        has_fcp = true
+                        fcp_us = f.ts_us
+                        fcp_pid = f.pid
+                        fcp_tid = f.tid
+                    }
+                }
+            }
+        }
+    }
+
+    if nav_pid < 0 && has_fcp && fcp_pid >= 0 {
+        nav_pid = fcp_pid
+        nav_tid = fcp_tid
+    }
+    if nav_pid < 0 && renderer_pid >= 0 {
+        nav_pid = renderer_pid
+        nav_tid = renderer_tid
+    }
+
+    let base_us = if has_nav_start {
+        nav_start_us
+    } else if has_any_ts {
+        min_ts_us
+    } else {
+        0.0
+    }
+    let nav_start_ms = base_us / 1000.0
+    let fcp_ms = if has_fcp && fcp_us >= base_us { (fcp_us - base_us) / 1000.0 } else { 0.0 }
+    let fmp_ms = if has_fmp && fmp_us >= base_us { (fmp_us - base_us) / 1000.0 } else { 0.0 }
+    let ttfb_ms = if has_ttfb && ttfb_us >= base_us { (ttfb_us - base_us) / 1000.0 } else { 0.0 }
+
+    // Select last valid main-frame LCP candidate (preferring matching nav_id / frame_id)
+    let lcp_ms: f64 = 0.0
+    let lcp_url = ""
+    let lcp_selector = ""
+    let has_lcp = false
+    let best_lcp_ts: f64 = -1.0
+    let best_lcp_order: u64 = 0
+    for i in 0..lcp_candidates.len() {
+        let c = lcp_candidates[i]
+        let nav_ok = main_nav_id.is_empty() || c.nav_id.is_empty() || c.nav_id == main_nav_id
+        let frame_ok = main_frame_id.is_empty() || c.frame_id.is_empty() || c.frame_id == main_frame_id
+        if c.ts_us >= base_us && nav_ok && frame_ok {
+            if !has_lcp || c.ts_us > best_lcp_ts || (c.ts_us == best_lcp_ts && c.order >= best_lcp_order) {
+                has_lcp = true
+                best_lcp_ts = c.ts_us
+                best_lcp_order = c.order
+                lcp_ms = (c.ts_us - base_us) / 1000.0
+                lcp_url = c.url.clone()
+                lcp_selector = c.selector.clone()
+            }
+        }
+    }
+
+    // Build LayoutShiftEntry list (excluding pre-navigation shifts) and compute W3C session window CLS.
+    // Match Google Lighthouse CumulativeLayoutShift.getLayoutShiftEvents (crbug.com/1094974 & 1302667):
+    // Chrome emits a synthetic `viewport` event during initial mobile emulation that sets `had_recent_input=true`
+    // for shifts within 500ms. Ignore `had_recent_input` within 500ms of first main-frame `viewport` until a
+    // non-recent-input shift occurs.
+    let viewport_change_us = base_us
+    let has_viewport_ev = false
+    for i in 0..raw_viewports.len() {
+        let (vts, vfid) = raw_viewports[i]
+        let frame_ok = main_frame_id.is_empty() || vfid.is_empty() || vfid == main_frame_id
+        if frame_ok && (!has_nav_start || vts >= base_us) && (!has_viewport_ev || vts < viewport_change_us) {
+            viewport_change_us = vts
+            has_viewport_ev = true
+        }
+    }
+    let sorted_shifts: Vec<RawLayoutShift> = []
+    for i in 0..raw_shifts.len() {
+        let s = raw_shifts[i]
+        if has_nav_start && s.ts_us < base_us { continue }
+        sorted_shifts.push(s.clone())
+    }
+    for i in 1..sorted_shifts.len() {
+        let key = sorted_shifts[i].clone()
+        let j = i
+        while j > 0 && sorted_shifts[j - 1].ts_us > key.ts_us {
+            sorted_shifts[j] = sorted_shifts[j - 1].clone()
+            j -= 1
+        }
+        sorted_shifts[j] = key
+    }
+    let layout_shifts: Vec<LayoutShiftEntry> = []
+    let must_respect_recent_input = false
+    for i in 0..sorted_shifts.len() {
+        let s = sorted_shifts[i]
+        let eff_recent_input = s.had_recent_input
+        if s.had_recent_input {
+            let since_vp_ms = (s.ts_us - viewport_change_us) / 1000.0
+            if since_vp_ms <= 500.0 && !must_respect_recent_input {
+                eff_recent_input = false
+            }
+        } else {
+            must_respect_recent_input = true
+        }
+        let rel_ms = if s.ts_us >= base_us { (s.ts_us - base_us) / 1000.0 } else { 0.0 }
+        layout_shifts.push(LayoutShiftEntry {
+            start_ms: rel_ms
+            value: s.score
+            had_recent_input: eff_recent_input
+            selector: s.selector.clone()
+        })
+    }
+    let cls = compute_session_window_cls(layout_shifts)
+
+    // Filter child CPU spans to CrRendererMain (nav_pid/nav_tid) after nav_start_us and sort by ts_us
+    let filtered_spans: Vec<RawChildSpan> = []
+    for i in 0..raw_child_spans.len() {
+        let sp = raw_child_spans[i]
+        if sp.pid >= 0 && nav_pid < 0 { continue }
+        if nav_pid >= 0 && sp.pid >= 0 && sp.pid != nav_pid { continue }
+        if nav_tid >= 0 && sp.tid >= 0 && sp.tid != nav_tid { continue }
+        if has_nav_start && sp.ts_us < nav_start_us { continue }
+        if sp.url.is_empty() && !sp.script_id.is_empty() {
+            if script_id_to_url.lookup(sp.script_id) is .Some(resolved) {
+                sp.url = resolved.clone()
+            }
+        }
+        filtered_spans.push(sp.clone())
+    }
+    for i in 1..filtered_spans.len() {
+        let key = filtered_spans[i].clone()
+        let j = i
+        while j > 0 && filtered_spans[j - 1].ts_us > key.ts_us {
+            filtered_spans[j] = filtered_spans[j - 1].clone()
+            j -= 1
+        }
+        filtered_spans[j] = key
+    }
+
+    // Filter RunTasks to CrRendererMain after nav_start_us, sort ascending (longer first on ties),
+    // and deduplicate nested child RunTasks BEFORE child-span attribution.
+    let cand_raw: Vec<RawLongTask> = []
+    for i in 0..raw_tasks.len() {
+        let rt = raw_tasks[i]
+        if rt.pid >= 0 && nav_pid < 0 { continue }
+        if nav_pid >= 0 && rt.pid >= 0 && rt.pid != nav_pid { continue }
+        if nav_tid >= 0 && rt.tid >= 0 && rt.tid != nav_tid { continue }
+        if has_nav_start && rt.ts_us < nav_start_us { continue }
+        cand_raw.push(rt.clone())
+    }
+    for i in 1..cand_raw.len() {
+        let key = cand_raw[i].clone()
+        let j = i
+        while j > 0 && (cand_raw[j - 1].ts_us > key.ts_us ||
+            (std.f64.abs(cand_raw[j - 1].ts_us - key.ts_us) < 10.0 && cand_raw[j - 1].dur_us < key.dur_us)) {
+            cand_raw[j] = cand_raw[j - 1].clone()
+            j -= 1
+        }
+        cand_raw[j] = key
+    }
+
+    let long_tasks: Vec<LongTask> = []
+    let tbt_ms: f64 = 0.0
+    let max_fid_ms: f64 = 0.0
+    let last_end_us: f64 = -1.0
+    let sp_idx: u64 = 0
+    for i in 0..cand_raw.len() {
+        let rt = cand_raw[i]
+        let task_end_us = rt.ts_us + rt.dur_us
+        if task_end_us <= last_end_us + 50.0 {
+            continue
+        }
+        last_end_us = task_end_us
+
+        while sp_idx < filtered_spans.len() && filtered_spans[sp_idx].ts_us < rt.ts_us {
+            sp_idx += 1
+        }
+        let has_eval_script = false
+        let has_parse = false
+        let has_layout = false
+        let has_paint = false
+        let child_urls: Vec<str> = []
+        if !rt.script_url.is_empty() {
+            child_urls.push(rt.script_url.clone())
+        }
+        let k = sp_idx
+        while k < filtered_spans.len() && filtered_spans[k].ts_us <= task_end_us {
+            let sp = filtered_spans[k]
+            match sp.kind {
+                .EvalScript => { has_eval_script = true }
+                .Parse => { has_parse = true }
+                .Layout => { has_layout = true }
+                .Paint => { has_paint = true }
+            }
+            if !sp.url.is_empty() && child_urls.len() < 16 && !child_urls.contains(sp.url) {
+                child_urls.push(sp.url.clone())
+            }
+            k += 1
+        }
+        let script_url = if !child_urls.is_empty() { child_urls[0].clone() } else { "" }
+        let dur_ms = rt.dur_us / 1000.0
+        let start_ms: f64 = if rt.ts_us >= base_us { (rt.ts_us - base_us) / 1000.0 } else { 0.0 }
+        let end_ms = start_ms + dur_ms
+
+        long_tasks.push(LongTask {
+            start_ms: start_ms
+            duration_ms: dur_ms
+            script_url: script_url
+            did_layout: has_layout
+            did_parse: has_parse
+            did_paint: has_paint
+            did_eval_script: has_eval_script
+            child_urls: child_urls
+        })
+
+        if fcp_ms <= 0.0 {
+            if dur_ms > 50.0 {
+                tbt_ms = tbt_ms + (dur_ms - 50.0)
+            }
+            if dur_ms > max_fid_ms {
+                max_fid_ms = dur_ms
+            }
+        } else if end_ms > fcp_ms {
+            let clipped_start = std.f64.max(start_ms, fcp_ms)
+            let clipped_dur = end_ms - clipped_start
+            if clipped_dur > 50.0 {
+                tbt_ms = tbt_ms + (clipped_dur - 50.0)
+            }
+            if clipped_dur > max_fid_ms {
+                max_fid_ms = clipped_dur
+            }
+        }
+    }
+    if max_fid_ms == 0.0 && fcp_ms > 0.0 {
+        max_fid_ms = 16.0
+    }
+
+    // Sort long tasks by start_ms and compute TTI (first 5000ms quiet window without >50ms tasks after FCP)
+    let sorted_tasks = long_tasks.clone()
+    sort_long_tasks_by_start(mut sorted_tasks)
+    let tti_ms = fcp_ms
+    for i in 0..sorted_tasks.len() {
+        let lt = sorted_tasks[i]
+        if lt.duration_ms <= 50.0 { continue }
+        let end_ms = lt.start_ms + lt.duration_ms
+        if end_ms > tti_ms {
+            if lt.start_ms - tti_ms >= 5000.0 {
+                break
+            }
+            tti_ms = end_ms
+        }
+    }
+
+    // Visual Speed Index approximation from observed FCP/LCP when no filmstrip frames exist
+    let speed_index_ms = if lcp_ms > fcp_ms && fcp_ms > 0.0 {
+        fcp_ms + 0.5 * (lcp_ms - fcp_ms)
+    } else if lcp_ms > 0.0 {
+        lcp_ms
+    } else {
+        fcp_ms
+    }
+
+    // Main-thread category breakdown (filtered to main renderer thread after nav_start, deduplicating nested RunTasks)
+    let filtered_rt: Vec<(f64, f64)> = []
+    for i in 0..run_task_entries.len() {
+        let e = run_task_entries[i]
+        if nav_pid >= 0 && e.pid >= 0 && e.pid != nav_pid { continue }
+        if nav_tid >= 0 && e.tid >= 0 && e.tid != nav_tid { continue }
+        if has_nav_start && e.ts_us < nav_start_us { continue }
+        filtered_rt.push((e.ts_us, e.dur_us))
+    }
+    for i in 1..filtered_rt.len() {
+        let key = filtered_rt[i]
+        let j = i
+        while j > 0 && (filtered_rt[j - 1].0 > key.0 ||
+            (std.f64.abs(filtered_rt[j - 1].0 - key.0) < 10.0 && filtered_rt[j - 1].1 < key.1)) {
+            filtered_rt[j] = filtered_rt[j - 1]
+            j -= 1
+        }
+        filtered_rt[j] = key
+    }
+    let run_task_total_ms: f64 = 0.0
+    let last_rt_end_us: f64 = -1.0
+    for i in 0..filtered_rt.len() {
+        let (ts, dur) = filtered_rt[i]
+        let end_us = ts + dur
+        if end_us <= last_rt_end_us + 50.0 {
+            continue
+        }
+        last_rt_end_us = end_us
+        run_task_total_ms = run_task_total_ms + (dur / 1000.0)
+    }
+    let categorized_ms = script_eval_ms + style_layout_ms + paint_ms + parse_html_ms + gc_ms
+    let remainder_ms = if run_task_total_ms > categorized_ms {
+        run_task_total_ms - categorized_ms
+    } else {
+        0.0
+    }
+    let other_ms = std.f64.max(explicit_other_ms, remainder_ms)
+
+    let slices: Vec<MainThreadSlice> = []
+    if script_eval_ms > 0.0 {
+        slices.push(MainThreadSlice { category: "scriptEvaluation", duration_ms: script_eval_ms })
+    }
+    if style_layout_ms > 0.0 {
+        slices.push(MainThreadSlice { category: "styleLayout", duration_ms: style_layout_ms })
+    }
+    if paint_ms > 0.0 {
+        slices.push(MainThreadSlice { category: "paintCompositeRender", duration_ms: paint_ms })
+    }
+    if parse_html_ms > 0.0 {
+        slices.push(MainThreadSlice { category: "parseHTML", duration_ms: parse_html_ms })
+    }
+    if gc_ms > 0.0 {
+        slices.push(MainThreadSlice { category: "garbageCollection", duration_ms: gc_ms })
+    }
+    if other_ms > 0.0 {
+        slices.push(MainThreadSlice { category: "other", duration_ms: other_ms })
+    }
+
+    TraceMetrics {
+        has_trace: true
+        nav_start_ms: nav_start_ms
+        ttfb_ms: ttfb_ms
+        fcp_ms: fcp_ms
+        lcp_ms: lcp_ms
+        lcp_selector: lcp_selector
+        lcp_url: lcp_url
+        fmp_ms: fmp_ms
+        tbt_ms: tbt_ms
+        tti_ms: tti_ms
+        max_potential_fid_ms: max_fid_ms
+        speed_index_ms: speed_index_ms
+        cls: cls
+        inp_ms: 0.0
+        long_tasks: sorted_tasks
+        layout_shifts: layout_shifts
+        main_thread_slices: slices
+        total_bootup_ms: bootup_ms
+    }
+}

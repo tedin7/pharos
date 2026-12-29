@@ -1,0 +1,365 @@
+namespace pharos_cli
+
+fn make_scored_report(perf: f64, a11y: f64, bp: f64, seo: f64) -> pharos_core.AuditReport {
+    pharos_core.AuditReport {
+        pharos_version: "0.1.0"
+        lighthouse_compat_version: "12.8.0"
+        requested_url: "https://example.com"
+        final_url: "https://example.com"
+        fetch_time_iso: "2026-12-29T00:00:00Z"
+        form_factor: .Mobile
+        categories: [
+            pharos_core.CategoryScore {
+                id: .Performance
+                title: "Performance"
+                score: perf
+                passed: 1
+                failed: 0
+                warnings: 0
+                not_applicable: 0
+            }
+            pharos_core.CategoryScore {
+                id: .Accessibility
+                title: "Accessibility"
+                score: a11y
+                passed: 1
+                failed: 0
+                warnings: 0
+                not_applicable: 0
+            }
+            pharos_core.CategoryScore {
+                id: .BestPractices
+                title: "Best Practices"
+                score: bp
+                passed: 1
+                failed: 0
+                warnings: 0
+                not_applicable: 0
+            }
+            pharos_core.CategoryScore {
+                id: .Seo
+                title: "SEO"
+                score: seo
+                passed: 1
+                failed: 0
+                warnings: 0
+                not_applicable: 0
+            }
+        ]
+        audits: []
+        elapsed_ms: 42.0
+    }
+}
+
+test "parse_args empty argv returns ShowHelp with defaults" {
+    let opts = parse_args([]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert opts.command is .ShowHelp
+    assert opts.form_factor == .Mobile
+    assert opts.throttling == .Simulated
+    assert opts.cdp_mode == .Smart
+    assert opts.output == .Cli
+    assert opts.max_pages == 50
+    assert opts.max_depth == 3
+    assert opts.timeout_ms == 30000
+    assert !opts.no_color
+    assert !has_any_threshold(opts.fail_under)
+}
+
+test "parse_args help and version flags" {
+    let h1 = parse_args(["-h"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert h1.command is .ShowHelp
+
+    let h2 = parse_args(["https://example.com", "--help"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert h2.command is .ShowHelp
+
+    let v1 = parse_args(["-V"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert v1.command is .ShowVersion
+
+    let v2 = parse_args(["--version"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert v2.command is .ShowVersion
+}
+
+test "parse_args bare URL and audit subcommand with both flag styles" {
+    let opts = parse_args([
+        "https://pharos.dev"
+        "--desktop"
+        "--throttling=devtools"
+        "--cdp=all"
+        "--output=lhr"
+        "--json-out"
+        "out.json"
+        "--html-out=out.html"
+        "--sarif-out"
+        "out.sarif"
+        "--md-out=out.md"
+        "--compare"
+        "base.json"
+        "--chrome=/usr/bin/chromium"
+        "--no-color"
+        "--timeout-ms=45000"
+    ]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    match opts.command {
+        .AuditUrl { url } => assert url == "https://pharos.dev"
+        _ => assert false
+    }
+    assert opts.form_factor == .Desktop
+    assert opts.throttling == .DevTools
+    assert opts.cdp_mode == .All
+    assert opts.output == .Json
+    assert opts.json_out == "out.json"
+    assert opts.html_out == "out.html"
+    assert opts.sarif_out == "out.sarif"
+    assert opts.md_out == "out.md"
+    assert opts.compare_path == "base.json"
+    assert opts.chrome_path == "/usr/bin/chromium"
+    assert opts.no_color
+    assert opts.timeout_ms == 45000
+
+    let opts2 = parse_args(["audit", "https://example.org", "--form-factor", "desktop", "--static-only"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    match opts2.command {
+        .AuditUrl { url } => assert url == "https://example.org"
+        _ => assert false
+    }
+    assert opts2.form_factor == .Desktop
+    assert opts2.cdp_mode == .StaticOnly
+}
+
+test "parse_args crawl flag and crawl subcommand" {
+    let opts1 = parse_args(["https://example.com", "--crawl", "--max-pages=25", "--max-depth", "2"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    match opts1.command {
+        .CrawlSite { url } => assert url == "https://example.com"
+        _ => assert false
+    }
+    assert opts1.max_pages == 25
+    assert opts1.max_depth == 2
+
+    let opts2 = parse_args(["crawl", "https://docs.example.com", "--cdp", "static-only"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    match opts2.command {
+        .CrawlSite { url } => assert url == "https://docs.example.com"
+        _ => assert false
+    }
+    assert opts2.cdp_mode == .StaticOnly
+}
+
+test "parse_args analyze, audit-html, compare, and mcp subcommands" {
+    let t1 = parse_args(["analyze", "trace.json", "--url", "https://app.test"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    match t1.command {
+        .AnalyzeTrace { path, url } => {
+            assert path == "trace.json"
+            assert url == "https://app.test"
+        }
+        _ => assert false
+    }
+
+    let h1 = parse_args(["audit-html", "page.html", "--output", "sarif"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    match h1.command {
+        .AuditHtmlFile { path, url } => {
+            assert path == "page.html"
+            assert url == ""
+        }
+        _ => assert false
+    }
+    assert h1.output == .Sarif
+
+    let c1 = parse_args(["compare", "base.json", "curr.json", "--output=md"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    match c1.command {
+        .CompareFiles { baseline_path, current_path } => {
+            assert baseline_path == "base.json"
+            assert current_path == "curr.json"
+        }
+        _ => assert false
+    }
+    assert c1.output == .Markdown
+
+    let m1 = parse_args(["mcp"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert m1.command is .McpServer
+}
+
+test "parse_args fail-under normalizes 0..100 and 0.0..1.0 and supports all=" {
+    let o1 = parse_args([
+        "https://example.com"
+        "--fail-under"
+        "perf=80,a11y=0.95,bp=90,seo=100"
+    ]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert std.f64.abs(o1.fail_under.perf - 0.80) < 0.0001
+    assert std.f64.abs(o1.fail_under.a11y - 0.95) < 0.0001
+    assert std.f64.abs(o1.fail_under.bp - 0.90) < 0.0001
+    assert std.f64.abs(o1.fail_under.seo - 1.00) < 0.0001
+
+    let o2 = parse_args(["https://example.com", "--fail-under=all=85,perf=92"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert std.f64.abs(o2.fail_under.perf - 0.92) < 0.0001
+    assert std.f64.abs(o2.fail_under.a11y - 0.85) < 0.0001
+    assert std.f64.abs(o2.fail_under.bp - 0.85) < 0.0001
+    assert std.f64.abs(o2.fail_under.seo - 0.85) < 0.0001
+}
+
+test "parse_args rejects invalid flags, values, and missing positionals" {
+    let r1: Result<CliOptions, ArgError> = try parse_args(["--unknown-flag"])
+    assert r1.is_err()
+
+    let r2: Result<CliOptions, ArgError> = try parse_args(["https://a.com", "--output", "xml"])
+    assert r2.is_err()
+
+    let r3: Result<CliOptions, ArgError> = try parse_args(["https://a.com", "--fail-under=perf=105"])
+    assert r3.is_err()
+
+    let r4: Result<CliOptions, ArgError> = try parse_args(["https://a.com", "--fail-under=unknown=80"])
+    assert r4.is_err()
+
+    let r5: Result<CliOptions, ArgError> = try parse_args(["compare", "only-one.json"])
+    assert r5.is_err()
+
+    let r6: Result<CliOptions, ArgError> = try parse_args(["https://a.com", "--max-pages", "abc"])
+    assert r6.is_err()
+
+    let r7: Result<CliOptions, ArgError> = try parse_args(["https://a.com", "--json-out"])
+    assert r7.is_err()
+
+    let r8: Result<CliOptions, ArgError> = try parse_args(["https://a.com", "--runs", "0"])
+    assert r8.is_err()
+
+    let r9: Result<CliOptions, ArgError> = try parse_args(["https://a.com", "--runs=30"])
+    assert r9.is_err()
+
+    let ok_runs = parse_args(["https://a.com", "--runs", "3"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert ok_runs.runs == 3
+
+    let d1 = parse_args(["daemon", "--port", "9333"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert d1.command is .Daemon { port: 9333, stop: false }
+
+    let d2 = parse_args(["daemon", "--stop"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert d2.command is .Daemon { port: 9229, stop: true }
+
+    let nd = parse_args(["https://a.com", "--no-daemon"]) catch {
+        ArgError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert nd.no_daemon
+}
+
+test "check_thresholds reports only failing categories and passes at exact boundary" {
+    let report = make_scored_report(0.80, 0.90, 0.75, 0.95)
+    let pass_t = Thresholds {
+        perf: 0.80
+        a11y: 0.90
+        bp: -1.0
+        seo: 0.90
+    }
+    let ok_v = check_thresholds(report, pass_t)
+    assert ok_v.is_empty()
+
+    let strict_t = Thresholds {
+        perf: 0.85
+        a11y: 0.90
+        bp: 0.80
+        seo: 0.98
+    }
+    let fails = check_thresholds(report, strict_t)
+    assert fails.len() == 3
+    assert fails[0].contains("Performance")
+    assert fails[0].contains("80")
+    assert fails[0].contains("85")
+    assert fails[1].contains("Best Practices")
+    assert fails[2].contains("SEO")
+}
+
+test "usage_text documents commands and flags" {
+    let u = usage_text()
+    assert u.contains("Pharos")
+    assert u.contains("pharos mcp")
+    assert u.contains("--fail-under")
+    assert u.contains("--json-out")
+    assert u.contains("--sarif-out")
+}

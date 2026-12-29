@@ -1,0 +1,245 @@
+namespace pharos_crawl
+
+fn make_fixture_page(url: str, status: u64, html: str) -> CrawledPage {
+    CrawledPage {
+        url: url.clone()
+        final_url: url.clone()
+        status_code: status
+        headers: [
+            pharos_core.HeaderEntry {
+                name: "Content-Type"
+                value: "text/html; charset=utf-8"
+            }
+            pharos_core.HeaderEntry {
+                name: "Cache-Control"
+                value: "public, max-age=3600"
+            }
+            pharos_core.HeaderEntry {
+                name: "Content-Encoding"
+                value: "gzip"
+            }
+        ]
+        html: html.clone()
+        redirect_count: 0
+        elapsed_ms: 42.5
+        error: .None
+    }
+}
+
+test "default_crawl_config returns sensible defaults" {
+    let cfg = default_crawl_config()
+    assert(cfg.max_pages == 50)
+    assert(cfg.max_depth == 3)
+    assert(cfg.timeout_ms == 15000)
+    assert(cfg.cdp_mode == .Smart)
+    assert(cfg.form_factor == .Mobile)
+    assert(!cfg.user_agent.is_empty())
+}
+
+test "crawled_page_to_snapshot maps page, headers, redirects, robots, and document request" {
+    let page = CrawledPage {
+        url: "http://example.com/"
+        final_url: "https://example.com/"
+        status_code: 200
+        headers: [
+            pharos_core.HeaderEntry {
+                name: "Content-Type"
+                value: "text/html; charset=UTF-8"
+            }
+            pharos_core.HeaderEntry {
+                name: "Cache-Control"
+                value: "public, max-age=600"
+            }
+            pharos_core.HeaderEntry {
+                name: "Content-Encoding"
+                value: "br"
+            }
+        ]
+        html: "<!doctype html><html><head><title>Hi</title></head><body>Hello</body></html>"
+        redirect_count: 1
+        elapsed_ms: 85.0
+        error: .None
+    }
+    let robots = parse_robots_txt("User-agent: *\nDisallow: /admin/", "Pharos/0.1")
+    let snap = crawled_page_to_snapshot(page, robots, true, .Desktop)
+
+    assert(snap.url == "http://example.com/")
+    assert(snap.final_url == "https://example.com/")
+    assert(snap.status_code == 200)
+    assert(snap.form_factor == .Desktop)
+    assert(snap.is_https)
+    assert(snap.redirects_http_to_https)
+    assert(snap.redirect_count == 1)
+    assert(snap.has_robots_txt)
+    assert(snap.robots_txt_valid)
+    assert(snap.headers.len() == 3)
+    assert(snap.requests.len() == 1)
+    assert(snap.requests[0].mime_type == "text/html")
+    assert(snap.requests[0].content_encoding == "br")
+    assert(snap.requests[0].cache_max_age_sec == 600)
+    assert(snap.requests[0].is_https)
+}
+
+test "select_cdp_targets respects StaticOnly, Smart, and All modes" {
+    let clusters = cluster_urls([
+        "https://example.com/"
+        "https://example.com/blog/post-one"
+        "https://example.com/blog/post-two-longer"
+        "https://example.com/products/101"
+        "https://example.com/products/202"
+    ])
+    assert(clusters.len() == 3)
+
+    let static_targets = select_cdp_targets(clusters, .StaticOnly)
+    assert(static_targets.len() == 0)
+
+    let smart_targets = select_cdp_targets(clusters, .Smart)
+    assert(smart_targets.len() == 3)
+    assert(smart_targets[0] == "https://example.com/")
+    assert(smart_targets[1] == "https://example.com/blog/post-one")
+    assert(smart_targets[2] == "https://example.com/products/101")
+
+    let all_targets = select_cdp_targets(clusters, .All)
+    assert(all_targets.len() == 5)
+}
+
+test "crawl_site_from_fixtures performs robots, sitemap, BFS, depth/max_pages caps, and clustering" {
+    let fixtures: Map<str, CrawledPage> = Map.new<str, CrawledPage>()
+    fixtures.insert(
+        "https://example.com/robots.txt",
+        make_fixture_page(
+            "https://example.com/robots.txt",
+            200,
+            "User-agent: *\nDisallow: /admin/\nSitemap: https://example.com/sitemap.xml\n",
+        ),
+    )
+    fixtures.insert(
+        "https://example.com/sitemap.xml",
+        make_fixture_page(
+            "https://example.com/sitemap.xml",
+            200,
+            "<urlset><url><loc>https://example.com/blog/post-1</loc></url><url><loc>https://example.com/blog/post-2</loc></url><url><loc>https://example.com/admin/secret</loc></url></urlset>",
+        ),
+    )
+    fixtures.insert(
+        "https://example.com/",
+        make_fixture_page(
+            "https://example.com/",
+            200,
+            "<html><body><a href='/about'>About</a><a href='/admin/panel'>Admin</a><a href='https://other.org/x'>Ext</a></body></html>",
+        ),
+    )
+    fixtures.insert(
+        "https://example.com/about",
+        make_fixture_page(
+            "https://example.com/about",
+            200,
+            "<html><body><a href='/products/123'>P1</a><a href='/products/456'>P2</a></body></html>",
+        ),
+    )
+    fixtures.insert(
+        "https://example.com/blog/post-1",
+        make_fixture_page("https://example.com/blog/post-1", 200, "<html><body>Post 1</body></html>"),
+    )
+    fixtures.insert(
+        "https://example.com/blog/post-2",
+        make_fixture_page("https://example.com/blog/post-2", 200, "<html><body>Post 2</body></html>"),
+    )
+    fixtures.insert(
+        "https://example.com/products/123",
+        make_fixture_page(
+            "https://example.com/products/123",
+            200,
+            "<html><body><a href='/deep/ignored-at-depth-3'>Deep</a></body></html>",
+        ),
+    )
+    fixtures.insert(
+        "https://example.com/products/456",
+        make_fixture_page("https://example.com/products/456", 200, "<html><body>P2</body></html>"),
+    )
+
+    let cfg = CrawlConfig {
+        max_pages: 10
+        max_depth: 2
+        timeout_ms: 5000
+        cdp_mode: .Smart
+        form_factor: .Mobile
+        user_agent: "Pharos/0.1"
+    }
+    let res = crawl_site_from_fixtures("https://example.com", cfg, fixtures)
+
+    assert(res.seed_url == "https://example.com/")
+    assert(res.has_robots_txt)
+    assert(res.robots.valid)
+    assert(res.sitemap_url_count == 3)
+    // Crawled: /, /blog/post-1, /blog/post-2, /about, /products/123, /products/456 (admin disallowed; deep exceeds max_depth=2)
+    assert(res.pages.len() == 6)
+    // Clusters: /, /blog/:slug, /about, /products/:id
+    assert(res.clusters.len() == 4)
+    assert(res.cdp_targets.len() == 4)
+
+    // Verify max_pages cap
+    let capped_cfg = CrawlConfig {
+        max_pages: 2
+        max_depth: 3
+        timeout_ms: 5000
+        cdp_mode: .All
+        form_factor: .Desktop
+        user_agent: "Pharos/0.1"
+    }
+    let capped = crawl_site_from_fixtures("https://example.com", capped_cfg, fixtures)
+    assert(capped.pages.len() == 2)
+    assert(capped.cdp_targets.len() == 2)
+}
+
+test "crawl_site_from_fixtures expands sitemap index and handles invalid seed" {
+    let fixtures: Map<str, CrawledPage> = Map.new<str, CrawledPage>()
+    fixtures.insert(
+        "https://example.com/sitemap.xml",
+        make_fixture_page(
+            "https://example.com/sitemap.xml",
+            200,
+            "<sitemapindex><sitemap><loc>https://example.com/sitemap-posts.xml</loc></sitemap></sitemapindex>",
+        ),
+    )
+    fixtures.insert(
+        "https://example.com/sitemap-posts.xml",
+        make_fixture_page(
+            "https://example.com/sitemap-posts.xml",
+            200,
+            "<urlset><url><loc>https://example.com/blog/alpha-post</loc></url><url><loc>https://example.com/blog/beta-post</loc></url></urlset>",
+        ),
+    )
+    fixtures.insert(
+        "https://example.com/",
+        make_fixture_page("https://example.com/", 200, "<html><body>Home</body></html>"),
+    )
+    fixtures.insert(
+        "https://example.com/blog/alpha-post",
+        make_fixture_page("https://example.com/blog/alpha-post", 200, "<html><body>A</body></html>"),
+    )
+    fixtures.insert(
+        "https://example.com/blog/beta-post",
+        make_fixture_page("https://example.com/blog/beta-post", 200, "<html><body>B</body></html>"),
+    )
+
+    let cfg = default_crawl_config()
+    let res = crawl_site_from_fixtures("https://example.com/", cfg, fixtures)
+    assert(!res.has_robots_txt)
+    assert(res.sitemap_url_count == 2)
+    assert(res.pages.len() == 3)
+    assert(res.clusters.len() == 2)
+    assert(res.cdp_targets.len() == 2)
+
+    let bad = crawl_site_from_fixtures("not-a-url", cfg, fixtures)
+    assert(bad.pages.len() == 0)
+    assert(bad.clusters.len() == 0)
+}
+
+test "fetch_page_http returns graceful error on invalid URL without network I/O" {
+    provide { std.sys.Host } {
+        let p = fetch_page_http("not-a-valid-url", 1000)
+        assert(p.status_code == 0)
+        assert(p.error is .Some)
+    }
+}

@@ -1,0 +1,609 @@
+namespace pharos_core
+
+fn push_ansi(mut out: std.bytes.Bytes, use_color: bool, code: str) {
+    if !use_color {
+        return
+    }
+    out.push_byte(27)
+    out.push_str("[")
+    out.push_str(code)
+    out.push_str("m")
+}
+
+fn cli_score_color_code(pct: u64) -> str {
+    if pct >= 90 {
+        "32"
+    } else if pct >= 50 {
+        "33"
+    } else {
+        "31"
+    }
+}
+
+fn push_pad_right(mut out: std.bytes.Bytes, s: str, width: u64) {
+    out.push_str(s)
+    let len = s.len()
+    if len < width {
+        let rem = width - len
+        for _ in 0..rem {
+            out.push_byte(32)
+        }
+    }
+}
+
+fn push_u64_width3(mut out: std.bytes.Bytes, v: u64) {
+    if v < 10 {
+        out.push_str("  ")
+    } else if v < 100 {
+        out.push_str(" ")
+    }
+    out.push_u64(v)
+}
+
+fn push_score_bar(mut out: std.bytes.Bytes, pct: u64) {
+    let filled = (pct * 20) / 100
+    out.push_str("[")
+    for i in 0..20 {
+        if i < filled {
+            out.push_str("#")
+        } else {
+            out.push_str("-")
+        }
+    }
+    out.push_str("]")
+}
+
+fn is_cwv_audit_id(id: str) -> bool {
+    id == "first-contentful-paint"
+        || id == "largest-contentful-paint"
+        || id == "total-blocking-time"
+        || id == "cumulative-layout-shift"
+        || id == "speed-index"
+        || id == "server-response-time"
+        || id == "interaction-to-next-paint"
+}
+
+fn audit_sort_score(a: AuditResult) -> f64 {
+    match a.outcome {
+        .Scored { score } => score
+        .Error { .. } => -1.0
+        .Informative => 2.0
+        .NotApplicable => 2.0
+    }
+}
+
+fn collect_failing_audits(audits: Vec<AuditResult>) -> Vec<AuditResult> {
+    let failing: Vec<AuditResult> = []
+    let n = audits.len()
+    for i in 0..n {
+        let a = audits[i]
+        let include: bool = false
+        match a.outcome {
+            .Scored { score } => {
+                if score < 0.9 {
+                    include = true
+                }
+            }
+            .Error { .. } => {
+                include = true
+            }
+            _ => {}
+        }
+        if include {
+            failing.push(a.clone())
+        }
+    }
+    failing.sort_by { a, b =>
+        let sa = audit_sort_score(a)
+        let sb = audit_sort_score(b)
+        if sa < sb {
+            .Less
+        } else if sa > sb {
+            .Greater
+        } else if a.weight > b.weight {
+            .Less
+        } else if a.weight < b.weight {
+            .Greater
+        } else if a.id < b.id {
+            .Less
+        } else if a.id > b.id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    failing
+}
+
+/// Renders a crisp terminal summary with category scores, Core Web Vitals, and top failing audits.
+pub fn render_cli_summary(report: AuditReport, use_color: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let url = if report.final_url.is_empty() {
+        report.requested_url.clone()
+    } else {
+        report.final_url.clone()
+    }
+    let ver = if report.pharos_version.is_empty() {
+        "0.1.0"
+    } else {
+        report.pharos_version.clone()
+    }
+    let ff = match report.form_factor {
+        .Mobile => "mobile"
+        .Desktop => "desktop"
+    }
+
+    push_ansi(mut out, use_color, "1")
+    out.push_str("Pharos v")
+    out.push_str(ver)
+    push_ansi(mut out, use_color, "0")
+    out.push_str(" | ")
+    out.push_str(url)
+    out.push_str(" (")
+    out.push_str(ff)
+    out.push_str(", ")
+    out.push_str(fmt_f64_1(report.elapsed_ms))
+    out.push_str(" ms)\n")
+    out.push_str("----------------------------------------------------------------------\n")
+
+    // Category scores table
+    push_ansi(mut out, use_color, "1")
+    out.push_str("Category          Score  Bar                     Pass  Warn  Fail  N/A\n")
+    push_ansi(mut out, use_color, "0")
+    let n_cats = report.categories.len()
+    for ci in 0..n_cats {
+        let cat = report.categories[ci]
+        let pct = score_to_pct_u64(cat.score)
+        let code = cli_score_color_code(pct)
+        push_pad_right(mut out, cat.title, 18)
+        push_ansi(mut out, use_color, code)
+        push_u64_width3(mut out, pct)
+        out.push_str("    ")
+        push_score_bar(mut out, pct)
+        push_ansi(mut out, use_color, "0")
+        out.push_str("  ")
+        push_u64_width3(mut out, cat.passed)
+        out.push_str("   ")
+        push_u64_width3(mut out, cat.warnings)
+        out.push_str("   ")
+        push_u64_width3(mut out, cat.failed)
+        out.push_str("  ")
+        push_u64_width3(mut out, cat.not_applicable)
+        out.push_str("\n")
+    }
+
+    // Core Web Vitals metrics
+    let has_cwv: bool = false
+    let n_audits = report.audits.len()
+    for i in 0..n_audits {
+        if is_cwv_audit_id(report.audits[i].id) {
+            has_cwv = true
+        }
+    }
+    if has_cwv {
+        out.push_str("\n")
+        push_ansi(mut out, use_color, "1")
+        out.push_str("Core Web Vitals\n")
+        push_ansi(mut out, use_color, "0")
+        for i in 0..n_audits {
+            let a = report.audits[i]
+            if is_cwv_audit_id(a.id) {
+                let pct: u64 = match a.outcome {
+                    .Scored { score } => score_to_pct_u64(score)
+                    _ => 0
+                }
+                let code = cli_score_color_code(pct)
+                out.push_str("  ")
+                push_pad_right(mut out, a.title, 28)
+                push_ansi(mut out, use_color, code)
+                push_u64_width3(mut out, pct)
+                push_ansi(mut out, use_color, "0")
+                if !a.display_value.is_empty() {
+                    out.push_str("  ")
+                    out.push_str(a.display_value)
+                }
+                out.push_str("\n")
+            }
+        }
+    }
+
+    // Top failing & warning audits
+    let failing = collect_failing_audits(report.audits)
+    if failing.len() > 0 {
+        out.push_str("\n")
+        push_ansi(mut out, use_color, "1")
+        out.push_str("Top Failing Audits\n")
+        push_ansi(mut out, use_color, "0")
+        let limit = if failing.len() > 10 { 10 } else { failing.len() }
+        for i in 0..limit {
+            let a = failing[i]
+            let pct: u64 = match a.outcome {
+                .Scored { score } => score_to_pct_u64(score)
+                _ => 0
+            }
+            let code = cli_score_color_code(pct)
+            out.push_str("  [")
+            push_ansi(mut out, use_color, code)
+            push_u64_width3(mut out, pct)
+            push_ansi(mut out, use_color, "0")
+            out.push_str("] ")
+            out.push_str(a.id)
+            out.push_str(" (")
+            out.push_str(category_id_str(a.category))
+            out.push_str("): ")
+            out.push_str(a.title)
+            if !a.display_value.is_empty() {
+                out.push_str(" -- ")
+                out.push_str(a.display_value)
+            }
+            out.push_str("\n")
+        }
+    }
+
+    bytes_to_str(out)
+}
+
+fn escape_md_cell(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == 124 {
+            out.push_str("\\|")
+        } else if b == 10 || b == 13 {
+            out.push_byte(32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    bytes_to_str(out)
+}
+
+fn md_score_badge(pct: u64) -> str {
+    if pct >= 90 {
+        "PASS"
+    } else if pct >= 50 {
+        "WARN"
+    } else {
+        "FAIL"
+    }
+}
+
+/// Renders a clean Markdown audit report.
+pub fn render_markdown(report: AuditReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let url = if report.final_url.is_empty() {
+        report.requested_url.clone()
+    } else {
+        report.final_url.clone()
+    }
+    let ff = match report.form_factor {
+        .Mobile => "Mobile"
+        .Desktop => "Desktop"
+    }
+
+    out.push_str("# Pharos Audit Report\n\n")
+    out.push_str("- **URL:** ")
+    out.push_str(url)
+    out.push_str("\n- **Form Factor:** ")
+    out.push_str(ff)
+    out.push_str("\n- **Fetched:** ")
+    out.push_str(report.fetch_time_iso)
+    out.push_str("\n- **Elapsed:** ")
+    out.push_str(fmt_f64_1(report.elapsed_ms))
+    out.push_str(" ms\n\n")
+
+    out.push_str("## Category Scores\n\n")
+    out.push_str("| Category | Score | Status | Passed | Warnings | Failed | N/A |\n")
+    out.push_str("| --- | ---: | :---: | ---: | ---: | ---: | ---: |\n")
+    let n_cats = report.categories.len()
+    for ci in 0..n_cats {
+        let cat = report.categories[ci]
+        let pct = score_to_pct_u64(cat.score)
+        out.push_str("| ")
+        out.push_str(escape_md_cell(cat.title))
+        out.push_str(" | **")
+        out.push_u64(pct)
+        out.push_str("** | ")
+        out.push_str(md_score_badge(pct))
+        out.push_str(" | ")
+        out.push_u64(cat.passed)
+        out.push_str(" | ")
+        out.push_u64(cat.warnings)
+        out.push_str(" | ")
+        out.push_u64(cat.failed)
+        out.push_str(" | ")
+        out.push_u64(cat.not_applicable)
+        out.push_str(" |\n")
+    }
+
+    // Core Web Vitals section if present
+    let has_cwv: bool = false
+    let n_audits = report.audits.len()
+    for i in 0..n_audits {
+        if is_cwv_audit_id(report.audits[i].id) {
+            has_cwv = true
+        }
+    }
+    if has_cwv {
+        out.push_str("\n## Core Web Vitals\n\n")
+        out.push_str("| Metric | Score | Value |\n")
+        out.push_str("| --- | ---: | --- |\n")
+        for i in 0..n_audits {
+            let a = report.audits[i]
+            if is_cwv_audit_id(a.id) {
+                let pct: u64 = match a.outcome {
+                    .Scored { score } => score_to_pct_u64(score)
+                    _ => 0
+                }
+                out.push_str("| ")
+                out.push_str(escape_md_cell(a.title))
+                out.push_str(" | ")
+                out.push_u64(pct)
+                out.push_str(" | ")
+                out.push_str(escape_md_cell(a.display_value))
+                out.push_str(" |\n")
+            }
+        }
+    }
+
+    // Failing & warning audits
+    let failing = collect_failing_audits(report.audits)
+    if failing.len() > 0 {
+        out.push_str("\n## Issues & Opportunities\n\n")
+        out.push_str("| Category | Audit | Score | Details |\n")
+        out.push_str("| --- | --- | ---: | --- |\n")
+        let n_fail = failing.len()
+        for i in 0..n_fail {
+            let a = failing[i]
+            let pct: u64 = match a.outcome {
+                .Scored { score } => score_to_pct_u64(score)
+                _ => 0
+            }
+            out.push_str("| ")
+            out.push_str(category_title(a.category))
+            out.push_str(" | `")
+            out.push_str(escape_md_cell(a.id))
+            out.push_str("` ")
+            out.push_str(escape_md_cell(a.title))
+            out.push_str(" | ")
+            out.push_u64(pct)
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(a.display_value))
+            out.push_str(" |\n")
+        }
+    }
+
+    bytes_to_str(out)
+}
+
+fn find_category_score(cats: Vec<CategoryScore>, id: CategoryId) -> Option<f64> {
+    let n = cats.len()
+    for i in 0..n {
+        if cats[i].id == id {
+            return .Some(cats[i].score)
+        }
+    }
+    .None
+}
+
+/// Compares a baseline AuditReport against a current AuditReport, returning category deltas,
+/// regressions (current_score + 0.01 < baseline_score), and improvements (current_score > baseline_score + 0.01).
+pub fn compare_reports(baseline: AuditReport, current: AuditReport) -> RegressionReport {
+    let canonical: Vec<CategoryId> = [.Performance, .Accessibility, .BestPractices, .Seo]
+    let deltas: Vec<ScoreDelta> = []
+    for i in 0..4 {
+        let cid = canonical[i]
+        let b_opt = find_category_score(baseline.categories, cid)
+        let c_opt = find_category_score(current.categories, cid)
+        if b_opt.is_some() || c_opt.is_some() {
+            let bs = b_opt ?? 0.0
+            let cs = c_opt ?? 0.0
+            deltas.push(ScoreDelta {
+                category: cid
+                baseline_score: bs
+                current_score: cs
+                delta: cs - bs
+            })
+        }
+    }
+
+    // Index baseline audits by id
+    let base_idx: Map<str, u64> = Map.new()
+    let nb = baseline.audits.len()
+    for i in 0..nb {
+        base_idx.insert(baseline.audits[i].id.clone(), i)
+    }
+
+    let regressions: Vec<AuditDiffItem> = []
+    let improvements: Vec<AuditDiffItem> = []
+
+    let nc = current.audits.len()
+    for i in 0..nc {
+        let cur = current.audits[i]
+        if base_idx.lookup(cur.id) is .Some(bi) {
+            let base = baseline.audits[bi]
+            if outcome_score(base.outcome) is .Some(bs) {
+                if outcome_score(cur.outcome) is .Some(cs) {
+                    if cs + 0.01 < bs {
+                        regressions.push(AuditDiffItem {
+                            audit_id: cur.id.clone()
+                            title: cur.title.clone()
+                            baseline_score: bs
+                            current_score: cs
+                            baseline_display: base.display_value.clone()
+                            current_display: cur.display_value.clone()
+                        })
+                    } else if cs > bs + 0.01 {
+                        improvements.push(AuditDiffItem {
+                            audit_id: cur.id.clone()
+                            title: cur.title.clone()
+                            baseline_score: bs
+                            current_score: cs
+                            baseline_display: base.display_value.clone()
+                            current_display: cur.display_value.clone()
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    regressions.sort_by { a, b =>
+        let da = a.baseline_score - a.current_score
+        let db = b.baseline_score - b.current_score
+        if da > db {
+            .Less
+        } else if da < db {
+            .Greater
+        } else if a.audit_id < b.audit_id {
+            .Less
+        } else if a.audit_id > b.audit_id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    improvements.sort_by { a, b =>
+        let da = a.current_score - a.baseline_score
+        let db = b.current_score - b.baseline_score
+        if da > db {
+            .Less
+        } else if da < db {
+            .Greater
+        } else if a.audit_id < b.audit_id {
+            .Less
+        } else if a.audit_id > b.audit_id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let b_url = if baseline.final_url.is_empty() {
+        baseline.requested_url.clone()
+    } else {
+        baseline.final_url.clone()
+    }
+    let c_url = if current.final_url.is_empty() {
+        current.requested_url.clone()
+    } else {
+        current.final_url.clone()
+    }
+
+    RegressionReport {
+        baseline_url: b_url
+        current_url: c_url
+        category_deltas: deltas
+        regressions: regressions
+        improvements: improvements
+    }
+}
+
+fn push_delta_cell(mut out: std.bytes.Bytes, baseline_score: f64, current_score: f64) {
+    let bp = score_to_pct_u64(baseline_score).to_i64()
+    let cp = score_to_pct_u64(current_score).to_i64()
+    let diff = cp - bp
+    if diff > 0 {
+        out.push_str("🟢 ▲ +")
+        out.push_i64(diff)
+    } else if diff < 0 {
+        out.push_str("🔴 ▼ ")
+        out.push_i64(diff)
+    } else {
+        out.push_str("⚪ 0")
+    }
+}
+
+/// Renders a GitHub PR comment Markdown report with category score delta arrows,
+/// top regressions, and top improvements.
+pub fn render_regression_markdown(diff: RegressionReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+
+    out.push_str("## Pharos Performance & Quality Diff\n\n")
+    out.push_str("- **Baseline:** ")
+    out.push_str(diff.baseline_url)
+    out.push_str("\n- **Current:** ")
+    out.push_str(diff.current_url)
+    out.push_str("\n\n")
+
+    out.push_str("### Category Scores\n\n")
+    out.push_str("| Category | Baseline | Current | Delta |\n")
+    out.push_str("| --- | ---: | ---: | :---: |\n")
+    let nd = diff.category_deltas.len()
+    for i in 0..nd {
+        let d = diff.category_deltas[i]
+        out.push_str("| ")
+        out.push_str(category_title(d.category))
+        out.push_str(" | ")
+        out.push_u64(score_to_pct_u64(d.baseline_score))
+        out.push_str(" | ")
+        out.push_u64(score_to_pct_u64(d.current_score))
+        out.push_str(" | ")
+        push_delta_cell(mut out, d.baseline_score, d.current_score)
+        out.push_str(" |\n")
+    }
+
+    out.push_str("\n### Top Regressions\n\n")
+    if diff.regressions.len() == 0 {
+        out.push_str("No regressions detected.\n")
+    } else {
+        out.push_str("| Audit | Baseline | Current | Delta | Value Change |\n")
+        out.push_str("| --- | ---: | ---: | :---: | --- |\n")
+        let limit = if diff.regressions.len() > 15 { 15 } else { diff.regressions.len() }
+        for i in 0..limit {
+            let item = diff.regressions[i]
+            out.push_str("| `")
+            out.push_str(escape_md_cell(item.audit_id))
+            out.push_str("` ")
+            out.push_str(escape_md_cell(item.title))
+            out.push_str(" | ")
+            out.push_u64(score_to_pct_u64(item.baseline_score))
+            out.push_str(" | ")
+            out.push_u64(score_to_pct_u64(item.current_score))
+            out.push_str(" | ")
+            push_delta_cell(mut out, item.baseline_score, item.current_score)
+            out.push_str(" | ")
+            if !item.baseline_display.is_empty() || !item.current_display.is_empty() {
+                out.push_str(escape_md_cell(item.baseline_display))
+                out.push_str(" -> ")
+                out.push_str(escape_md_cell(item.current_display))
+            } else {
+                out.push_str("-")
+            }
+            out.push_str(" |\n")
+        }
+    }
+
+    if diff.improvements.len() > 0 {
+        out.push_str("\n### Top Improvements\n\n")
+        out.push_str("| Audit | Baseline | Current | Delta | Value Change |\n")
+        out.push_str("| --- | ---: | ---: | :---: | --- |\n")
+        let limit = if diff.improvements.len() > 15 { 15 } else { diff.improvements.len() }
+        for i in 0..limit {
+            let item = diff.improvements[i]
+            out.push_str("| `")
+            out.push_str(escape_md_cell(item.audit_id))
+            out.push_str("` ")
+            out.push_str(escape_md_cell(item.title))
+            out.push_str(" | ")
+            out.push_u64(score_to_pct_u64(item.baseline_score))
+            out.push_str(" | ")
+            out.push_u64(score_to_pct_u64(item.current_score))
+            out.push_str(" | ")
+            push_delta_cell(mut out, item.baseline_score, item.current_score)
+            out.push_str(" | ")
+            if !item.baseline_display.is_empty() || !item.current_display.is_empty() {
+                out.push_str(escape_md_cell(item.baseline_display))
+                out.push_str(" -> ")
+                out.push_str(escape_md_cell(item.current_display))
+            } else {
+                out.push_str("-")
+            }
+            out.push_str(" |\n")
+        }
+    }
+
+    bytes_to_str(out)
+}

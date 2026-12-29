@@ -1,0 +1,1132 @@
+namespace pharos_core
+
+// ---------------------------------------------------------------------------
+// Google Lighthouse 13.9.1 Lantern Network Layer (Apache 2.0)
+// Ports: Constants.js, NetworkAnalyzer.js, TCPConnection.js, DNSCache.js,
+//        ConnectionPool.js
+// ---------------------------------------------------------------------------
+
+// Official Lighthouse v12/13 throttling & network constants
+pub const LANTERN_MOBILE_RTT_MS: f64 = 150.0
+pub const LANTERN_MOBILE_THROUGHPUT_BPS: f64 = 1638400.0
+pub const LANTERN_MOBILE_CPU_SLOWDOWN: f64 = 4.0
+
+pub const LANTERN_DESKTOP_RTT_MS: f64 = 40.0
+pub const LANTERN_DESKTOP_THROUGHPUT_BPS: f64 = 10240000.0
+pub const LANTERN_DESKTOP_CPU_SLOWDOWN: f64 = 1.0
+
+pub const LANTERN_DEVTOOLS_RTT_ADJUSTMENT_FACTOR: f64 = 3.75
+pub const LANTERN_DEVTOOLS_THROUGHPUT_ADJUSTMENT_FACTOR: f64 = 0.9
+
+pub const LANTERN_INITIAL_CWND: i64 = 10
+pub const LANTERN_TCP_SEGMENT_SIZE: f64 = 1460.0
+pub const LANTERN_INITIAL_CWD_BYTES: f64 = 14336.0
+pub const LANTERN_DEFAULT_SERVER_RESPONSE_TIME_MS: f64 = 30.0
+pub const LANTERN_SERVER_RESPONSE_TIME_DEFAULT_MS: f64 = 500.0
+pub const LANTERN_MIN_OBSERVED_RTT_MS: f64 = 0.0005
+pub const LANTERN_CONNECTIONS_PER_ORIGIN: u64 = 6
+pub const LANTERN_DNS_RTT_MULTIPLIER: f64 = 2.0
+pub const LANTERN_NETWORK_SUMMARY_KEY: str = "__SUMMARY__"
+
+// ---------------------------------------------------------------------------
+// Math & URL utilities
+// ---------------------------------------------------------------------------
+
+pub fn lantern_is_finite(x: f64) -> bool {
+    !std.f64.is_nan(x) && !std.f64.is_infinite(x)
+}
+
+pub fn lantern_log2(x: f64) -> f64 {
+    if x <= 0.0 || !lantern_is_finite(x) {
+        return 0.0
+    }
+    std.f64.ln(x) / 0.6931471805599453
+}
+
+pub fn lantern_ceil(x: f64) -> f64 {
+    let fl = std.f64.floor(x)
+    if x > fl {
+        fl + 1.0
+    } else {
+        fl
+    }
+}
+
+pub fn lantern_round_nonneg(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    std.f64.floor(x + 0.5)
+}
+
+pub fn lantern_eq_ci(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+priv fn slice_str_copy(s: str, start: u64, end: u64) -> str {
+    if start >= end || end > s.len() {
+        return ""
+    }
+    let v = std.text.get_view(s, start, end)
+    match v {
+        .Some(part) => {
+            let out = ""
+            out.push(part)
+            out
+        }
+        .None => ""
+    }
+}
+
+pub fn url_origin(url: str) -> str {
+    let scheme_pos = try { url.find("://")? } catch { NotFound { .. } => { return "" } }
+    let host_start = scheme_pos + 3
+    if host_start >= url.len() {
+        return ""
+    }
+    let slash_pos = try { url.find_from("/", host_start)? } catch { NotFound { .. } => url.len() }
+    let q_pos = try { url.find_from("?", host_start)? } catch { NotFound { .. } => url.len() }
+    let h_pos = try { url.find_from("#", host_start)? } catch { NotFound { .. } => url.len() }
+    let end_pos = slash_pos
+    if q_pos < end_pos {
+        end_pos = q_pos
+    }
+    if h_pos < end_pos {
+        end_pos = h_pos
+    }
+    slice_str_copy(url, 0, end_pos)
+}
+
+pub fn lantern_url_scheme(url: str) -> str {
+    let colon_pos = try { url.find(":")? } catch { NotFound { .. } => { return "" } }
+    std.text.ascii_lower_str(slice_str_copy(url, 0, colon_pos))
+}
+
+pub fn lantern_url_host(url: str) -> str {
+    let scheme_pos = try { url.find("://")? } catch { NotFound { .. } => { return "" } }
+    let host_start = scheme_pos + 3
+    if host_start >= url.len() {
+        return ""
+    }
+    let slash_pos = try { url.find_from("/", host_start)? } catch { NotFound { .. } => url.len() }
+    let q_pos = try { url.find_from("?", host_start)? } catch { NotFound { .. } => url.len() }
+    let h_pos = try { url.find_from("#", host_start)? } catch { NotFound { .. } => url.len() }
+    let end_pos = slash_pos
+    if q_pos < end_pos {
+        end_pos = q_pos
+    }
+    if h_pos < end_pos {
+        end_pos = h_pos
+    }
+    std.text.ascii_lower_str(slice_str_copy(url, host_start, end_pos))
+}
+
+pub fn lantern_strip_url_hash(url: str) -> str {
+    let hash_pos = try { url.find("#")? } catch { NotFound { .. } => { return url.clone() } }
+    slice_str_copy(url, 0, hash_pos)
+}
+
+pub fn lantern_urls_equal_no_hash(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    lantern_strip_url_hash(a) == lantern_strip_url_hash(b)
+}
+
+pub fn lantern_is_non_network_scheme(scheme_or_proto: str) -> bool {
+    let raw = std.text.ascii_lower_str(scheme_or_proto.trim())
+    let clean = try {
+        let idx = raw.find(":")?
+        slice_str_copy(raw, 0, idx)
+    } catch {
+        NotFound { .. } => raw.clone()
+    }
+    clean == "blob"
+        || clean == "data"
+        || clean == "intent"
+        || clean == "file"
+        || clean == "filesystem"
+        || clean == "chrome-extension"
+        || clean == "about"
+        || clean == "javascript"
+}
+
+pub fn lantern_is_multiplexed_proto(proto: str) -> bool {
+    let low = std.text.ascii_lower_str(proto.trim())
+    low == "h2" || low.starts_with("h3") || low.starts_with("h2") || low.contains("http/2") || low.contains("quic")
+}
+
+pub fn lantern_is_h3_proto(proto: str) -> bool {
+    let low = std.text.ascii_lower_str(proto.trim())
+    low.starts_with("h3") || low.contains("quic")
+}
+
+pub fn lantern_is_tls_request(r: NetworkRequest) -> bool {
+    if r.is_https {
+        return true
+    }
+    let sc = lantern_url_scheme(r.url)
+    sc == "https" || sc == "wss"
+}
+
+// ---------------------------------------------------------------------------
+// NetworkAnalyzer (exact port of NetworkAnalyzer.js)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct LanternStatSummary {
+    pub min: f64
+    pub max: f64
+    pub avg: f64
+    pub median: f64
+    pub count: u64
+}
+
+pub struct LanternNetworkAnalysis {
+    pub throughput_bps: f64
+    pub has_throughput: bool
+    pub rtt_ms: f64
+    pub additional_rtt_by_origin: Map<str, f64>
+    pub server_response_time_by_origin: Map<str, f64>
+}
+
+priv fn sort_f64_asc(mut xs: Vec<f64>) {
+    for i in 1..xs.len() {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+}
+
+pub fn lantern_stat_summary(values: Vec<f64>) -> LanternStatSummary {
+    if values.is_empty() {
+        return LanternStatSummary {
+            min: 0.0
+            max: 0.0
+            avg: 0.0
+            median: 0.0
+            count: 0
+        }
+    }
+    let sorted = values.clone()
+    sort_f64_asc(mut sorted)
+    let n = sorted.len()
+    let sum: f64 = 0.0
+    for i in 0..n {
+        sum = sum + sorted[i]
+    }
+    let mid = (n - 1) / 2
+    let med: f64 = if n % 2 == 0 {
+        (sorted[mid] + sorted[mid + 1]) * 0.5
+    } else {
+        sorted[mid]
+    }
+    LanternStatSummary {
+        min: sorted[0]
+        max: sorted[n - 1]
+        avg: sum / n.to_f64()
+        median: med
+        count: n
+    }
+}
+
+// Effective receiveHeadersEnd (ms relative to request start), falling back to
+// response_start_ms - start_ms for synthetic/unit-test requests.
+priv fn effective_receive_headers_ms(r: NetworkRequest) -> f64 {
+    if lantern_is_finite(r.receive_headers_ms) && r.receive_headers_ms > 0.0 {
+        return r.receive_headers_ms
+    }
+    let fallback = r.response_start_ms - r.start_ms
+    if lantern_is_finite(fallback) && fallback > 0.0 {
+        return fallback
+    }
+    -1.0
+}
+
+priv fn effective_send_end_ms(r: NetworkRequest, recv_headers_ms: f64) -> f64 {
+    if lantern_is_finite(r.receive_headers_ms) && r.receive_headers_ms > 0.0 {
+        if lantern_is_finite(r.send_start_ms) && r.send_start_ms >= 0.0 && r.send_start_ms <= recv_headers_ms {
+            return r.send_start_ms
+        }
+    }
+    0.0
+}
+
+priv fn server_response_pct_of_ttfb(resource_type: str) -> f64 {
+    if lantern_eq_ci(resource_type, "document")
+        || lantern_eq_ci(resource_type, "xhr")
+        || lantern_eq_ci(resource_type, "fetch")
+    {
+        return 0.9
+    }
+    0.4
+}
+
+pub fn lantern_can_trust_connection_info(requests: Vec<NetworkRequest>) -> bool {
+    let conn_started: Map<str, bool> = Map.new()
+    let conn_ids: Vec<str> = []
+    for i in 0..requests.len() {
+        let r = requests[i]
+        if r.connection_id.is_empty() {
+            return false
+        }
+        let cid = r.connection_id.clone()
+        if conn_started.lookup(cid) is .Some(prev) {
+            let next = prev || !r.connection_reused
+            conn_started.insert(cid.clone(), next)
+        } else {
+            conn_ids.push(cid.clone())
+            conn_started.insert(cid.clone(), !r.connection_reused)
+        }
+    }
+    if conn_ids.len() <= 1 {
+        return false
+    }
+    for i in 0..conn_ids.len() {
+        let cid = conn_ids[i].clone()
+        if conn_started.lookup(cid) is .Some(started) {
+            if !started {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Returns Vec<bool> indexed by request index: true if connection was reused.
+pub fn lantern_estimate_connection_reused(
+    requests: Vec<NetworkRequest>,
+    force_coarse: bool,
+) -> Vec<bool> {
+    let n = requests.len()
+    let reused: Vec<bool> = []
+    if !force_coarse && lantern_can_trust_connection_info(requests) {
+        for i in 0..n {
+            reused.push(requests[i].connection_reused)
+        }
+        return reused
+    }
+
+    for _ in 0..n {
+        reused.push(false)
+    }
+
+    // Group request indices by origin (skipping chrome-extension:)
+    let origin_list: Vec<str> = []
+    let origin_seen: Set<str> = Set.new()
+    for i in 0..n {
+        let orig = url_origin(requests[i].url)
+        if orig.is_empty() || orig.starts_with("chrome-extension:") {
+            continue
+        }
+        if !origin_seen.contains(orig) {
+            let _ = origin_seen.insert(orig.clone())
+            origin_list.push(orig.clone())
+        }
+    }
+
+    for oi in 0..origin_list.len() {
+        let orig = origin_list[oi].clone()
+        let earliest_end: f64 = std.f64.INFINITY
+        let first_idx: i64 = -1
+        let first_start: f64 = std.f64.INFINITY
+
+        for i in 0..n {
+            if url_origin(requests[i].url) != orig {
+                continue
+            }
+            let r = requests[i]
+            if lantern_is_finite(r.end_ms) && r.end_ms > 0.0 && r.end_ms < earliest_end {
+                earliest_end = r.end_ms
+            }
+            if first_idx < 0 || r.start_ms < first_start {
+                first_idx = i.to_i64()
+                first_start = r.start_ms
+            }
+        }
+
+        for i in 0..n {
+            if url_origin(requests[i].url) != orig {
+                continue
+            }
+            let r = requests[i]
+            let is_reused = r.start_ms >= earliest_end || lantern_is_multiplexed_proto(r.protocol)
+            reused[i] = is_reused
+        }
+        if first_idx >= 0 {
+            reused[first_idx.to_u64()] = false
+        }
+    }
+
+    reused
+}
+
+priv fn push_rtt_via_connection_timing(r: NetworkRequest, conn_reused: bool, mut out: Vec<f64>) {
+    if conn_reused {
+        return
+    }
+    if r.connect_end_ms >= 0.0 && r.connect_start_ms >= 0.0 && lantern_is_h3_proto(r.protocol) {
+        let dt = r.connect_end_ms - r.connect_start_ms
+        if lantern_is_finite(dt) && dt >= 0.0 {
+            out.push(dt)
+        }
+        return
+    }
+    if r.ssl_start_ms >= 0.0
+        && r.ssl_end_ms >= 0.0
+        && r.connect_start_ms >= 0.0
+        && r.connect_end_ms >= 0.0
+        && r.ssl_start_ms != r.connect_start_ms
+    {
+        let ssl_dt = r.connect_end_ms - r.ssl_start_ms
+        let tcp_dt = r.ssl_start_ms - r.connect_start_ms
+        if lantern_is_finite(ssl_dt) && ssl_dt >= 0.0 {
+            out.push(ssl_dt)
+        }
+        if lantern_is_finite(tcp_dt) && tcp_dt >= 0.0 {
+            out.push(tcp_dt)
+        }
+        return
+    }
+    if r.connect_start_ms >= 0.0 && r.connect_end_ms >= 0.0 {
+        let dt = r.connect_end_ms - r.connect_start_ms
+        if lantern_is_finite(dt) && dt >= 0.0 {
+            out.push(dt)
+        }
+    }
+}
+
+priv fn push_rtt_via_download_timing(
+    r: NetworkRequest,
+    conn_reused: bool,
+    mult: f64,
+    mut out: Vec<f64>,
+) {
+    if conn_reused {
+        return
+    }
+    let xfer = r.transfer_bytes.to_f64()
+    if xfer <= LANTERN_INITIAL_CWD_BYTES {
+        return
+    }
+    let recv_headers = effective_receive_headers_ms(r)
+    if recv_headers < 0.0 {
+        return
+    }
+    let total_time = r.end_ms - r.start_ms
+    let dl_after_fb = total_time - recv_headers
+    if !lantern_is_finite(dl_after_fb) || dl_after_fb <= 0.0 {
+        return
+    }
+    let n_rt = lantern_log2(xfer / LANTERN_INITIAL_CWD_BYTES)
+    if n_rt <= 0.0 || n_rt > 5.0 {
+        return
+    }
+    out.push((dl_after_fb / n_rt) * mult)
+}
+
+priv fn push_rtt_via_send_start_timing(
+    r: NetworkRequest,
+    conn_reused: bool,
+    mult: f64,
+    mut out: Vec<f64>,
+) {
+    if conn_reused {
+        return
+    }
+    if !lantern_is_finite(r.send_start_ms) || r.send_start_ms <= 0.0 {
+        return
+    }
+    let round_trips: f64 = 1.0
+    if !lantern_is_h3_proto(r.protocol) {
+        round_trips = round_trips + 1.0
+    }
+    if lantern_is_tls_request(r) {
+        round_trips = round_trips + 1.0
+    }
+    out.push((r.send_start_ms / round_trips) * mult)
+}
+
+priv fn push_rtt_via_headers_end_timing(
+    r: NetworkRequest,
+    conn_reused: bool,
+    mult: f64,
+    mut out: Vec<f64>,
+) {
+    let recv_headers = effective_receive_headers_ms(r)
+    if recv_headers <= 0.0 || r.resource_type.is_empty() {
+        return
+    }
+    let srv_pct = server_response_pct_of_ttfb(r.resource_type)
+    let est_srv = recv_headers * srv_pct
+    let round_trips: f64 = 1.0
+    if !conn_reused {
+        round_trips = round_trips + 1.0
+        if !lantern_is_h3_proto(r.protocol) {
+            round_trips = round_trips + 1.0
+        }
+        if lantern_is_tls_request(r) {
+            round_trips = round_trips + 1.0
+        }
+    }
+    let est = std.f64.max((recv_headers - est_srv) / round_trips, 3.0)
+    out.push(est * mult)
+}
+
+pub fn lantern_estimate_rtt_by_origin(
+    requests: Vec<NetworkRequest>,
+) -> Map<str, LanternStatSummary> {
+    let reused = lantern_estimate_connection_reused(requests, false)
+    let n = requests.len()
+    let coarse_mult: f64 = 0.3
+
+    let origin_list: Vec<str> = []
+    let origin_seen: Set<str> = Set.new()
+    for i in 0..n {
+        let orig = url_origin(requests[i].url)
+        if orig.is_empty() || orig.starts_with("chrome-extension:") {
+            continue
+        }
+        if !origin_seen.contains(orig) {
+            let _ = origin_seen.insert(orig.clone())
+            origin_list.push(orig.clone())
+        }
+    }
+
+    let summary_by_origin: Map<str, LanternStatSummary> = Map.new()
+    let all_estimates: Vec<f64> = []
+
+    for oi in 0..origin_list.len() {
+        let orig = origin_list[oi].clone()
+        let origin_est: Vec<f64> = []
+
+        for i in 0..n {
+            if url_origin(requests[i].url) != orig {
+                continue
+            }
+            let r = requests[i]
+            if r.transfer_bytes == 0 {
+                continue
+            }
+            push_rtt_via_connection_timing(r, reused[i], mut origin_est)
+        }
+
+        if origin_est.is_empty() {
+            for i in 0..n {
+                if url_origin(requests[i].url) != orig {
+                    continue
+                }
+                let r = requests[i]
+                if r.transfer_bytes == 0 {
+                    continue
+                }
+                push_rtt_via_download_timing(r, reused[i], coarse_mult, mut origin_est)
+            }
+            for i in 0..n {
+                if url_origin(requests[i].url) != orig {
+                    continue
+                }
+                let r = requests[i]
+                if r.transfer_bytes == 0 {
+                    continue
+                }
+                push_rtt_via_send_start_timing(r, reused[i], coarse_mult, mut origin_est)
+            }
+            for i in 0..n {
+                if url_origin(requests[i].url) != orig {
+                    continue
+                }
+                let r = requests[i]
+                if r.transfer_bytes == 0 {
+                    continue
+                }
+                push_rtt_via_headers_end_timing(r, reused[i], coarse_mult, mut origin_est)
+            }
+        }
+
+        if !origin_est.is_empty() {
+            let stat = lantern_stat_summary(origin_est)
+            summary_by_origin.insert(orig.clone(), stat)
+            for k in 0..origin_est.len() {
+                all_estimates.push(origin_est[k])
+            }
+        }
+    }
+
+    if !all_estimates.is_empty() {
+        summary_by_origin.insert(LANTERN_NETWORK_SUMMARY_KEY.clone(), lantern_stat_summary(all_estimates))
+    }
+    summary_by_origin
+}
+
+pub fn lantern_estimate_server_response_time_by_origin(
+    requests: Vec<NetworkRequest>,
+    rtt_by_origin: Map<str, f64>,
+) -> Map<str, LanternStatSummary> {
+    let n = requests.len()
+    let origin_list: Vec<str> = []
+    let origin_seen: Set<str> = Set.new()
+    for i in 0..n {
+        let orig = url_origin(requests[i].url)
+        if orig.is_empty() || orig.starts_with("chrome-extension:") {
+            continue
+        }
+        if !origin_seen.contains(orig) {
+            let _ = origin_seen.insert(orig.clone())
+            origin_list.push(orig.clone())
+        }
+    }
+
+    let summary_rtt: f64 = rtt_by_origin.lookup(LANTERN_NETWORK_SUMMARY_KEY) ?? 0.0
+    let result: Map<str, LanternStatSummary> = Map.new()
+    let all_estimates: Vec<f64> = []
+
+    for oi in 0..origin_list.len() {
+        let orig = origin_list[oi].clone()
+        let orig_rtt: f64 = rtt_by_origin.lookup(orig) ?? summary_rtt
+        let origin_est: Vec<f64> = []
+        for i in 0..n {
+            if url_origin(requests[i].url) != orig {
+                continue
+            }
+            let r = requests[i]
+            let recv_headers = effective_receive_headers_ms(r)
+            if recv_headers < 0.0 {
+                continue
+            }
+            let send_end = effective_send_end_ms(r, recv_headers)
+            let ttfb = recv_headers - send_end
+            let est = std.f64.max(ttfb - orig_rtt, 0.0)
+            origin_est.push(est)
+        }
+        if !origin_est.is_empty() {
+            result.insert(orig.clone(), lantern_stat_summary(origin_est))
+            for k in 0..origin_est.len() {
+                all_estimates.push(origin_est[k])
+            }
+        }
+    }
+
+    if !all_estimates.is_empty() {
+        result.insert(LANTERN_NETWORK_SUMMARY_KEY.clone(), lantern_stat_summary(all_estimates))
+    }
+    result
+}
+
+@derive(Copy)
+priv struct ThroughputBoundary {
+    time_sec: f64
+    is_start: bool
+}
+
+pub fn lantern_estimate_throughput(requests: Vec<NetworkRequest>) -> Option<f64> {
+    let total_bytes: f64 = 0.0
+    let boundaries: Vec<ThroughputBoundary> = []
+
+    for i in 0..requests.len() {
+        let r = requests[i]
+        let sc = lantern_url_scheme(r.url)
+        if sc == "data" || lantern_is_non_network_scheme(sc) {
+            continue
+        }
+        if !r.finished || r.status_code > 300 || r.transfer_bytes == 0 {
+            continue
+        }
+        let resp_ms = if r.response_start_ms > 0.0 {
+            r.response_start_ms
+        } else if r.receive_headers_ms > 0.0 {
+            r.start_ms + r.receive_headers_ms
+        } else {
+            r.start_ms
+        }
+        if !lantern_is_finite(resp_ms) || !lantern_is_finite(r.end_ms) || r.end_ms <= resp_ms {
+            continue
+        }
+        total_bytes = total_bytes + r.transfer_bytes.to_f64()
+        boundaries.push(ThroughputBoundary { time_sec: resp_ms / 1000.0, is_start: true })
+        boundaries.push(ThroughputBoundary { time_sec: r.end_ms / 1000.0, is_start: false })
+    }
+
+    if boundaries.is_empty() {
+        return .None
+    }
+
+    for i in 1..boundaries.len() {
+        let key = boundaries[i]
+        let j = i
+        while j > 0 && boundaries[j - 1].time_sec > key.time_sec {
+            boundaries[j] = boundaries[j - 1]
+            j -= 1
+        }
+        boundaries[j] = key
+    }
+
+    let inflight: u64 = 0
+    let cur_start: f64 = 0.0
+    let total_dur: f64 = 0.0
+    for i in 0..boundaries.len() {
+        let b = boundaries[i]
+        if b.is_start {
+            if inflight == 0 {
+                cur_start = b.time_sec
+            }
+            inflight += 1
+        } else if inflight > 0 {
+            inflight -= 1
+            if inflight == 0 {
+                total_dur = total_dur + std.f64.max(0.0, b.time_sec - cur_start)
+            }
+        }
+    }
+
+    if total_dur <= 0.0 {
+        return .None
+    }
+    .Some((total_bytes * 8.0) / total_dur)
+}
+
+pub fn lantern_analyze_network(requests: Vec<NetworkRequest>) -> LanternNetworkAnalysis {
+    let rtt_summaries = lantern_estimate_rtt_by_origin(requests)
+    let rtt_min_by_origin: Map<str, f64> = Map.new()
+
+    let origin_list: Vec<str> = []
+    let origin_seen: Set<str> = Set.new()
+    for i in 0..requests.len() {
+        let orig = url_origin(requests[i].url)
+        if orig.is_empty() || orig.starts_with("chrome-extension:") {
+            continue
+        }
+        if !origin_seen.contains(orig) {
+            let _ = origin_seen.insert(orig.clone())
+            origin_list.push(orig.clone())
+        }
+    }
+
+    let min_rtt: f64 = std.f64.INFINITY
+    for i in 0..origin_list.len() {
+        let orig = origin_list[i].clone()
+        if rtt_summaries.lookup(orig) is .Some(stat) {
+            let m = std.f64.max(stat.min, LANTERN_MIN_OBSERVED_RTT_MS)
+            rtt_min_by_origin.insert(orig.clone(), m)
+            if m < min_rtt {
+                min_rtt = m
+            }
+        }
+    }
+    if rtt_summaries.lookup(LANTERN_NETWORK_SUMMARY_KEY) is .Some(sum_stat) {
+        let sm = std.f64.max(sum_stat.min, LANTERN_MIN_OBSERVED_RTT_MS)
+        rtt_min_by_origin.insert(LANTERN_NETWORK_SUMMARY_KEY.clone(), sm)
+        if sm < min_rtt {
+            min_rtt = sm
+        }
+    }
+    let observed_min_rtt: f64 = if lantern_is_finite(min_rtt) { min_rtt } else { 0.0 }
+
+    let resp_summaries = lantern_estimate_server_response_time_by_origin(requests, rtt_min_by_origin)
+    let additional_rtt_by_origin: Map<str, f64> = Map.new()
+    let server_response_time_by_origin: Map<str, f64> = Map.new()
+
+    for i in 0..origin_list.len() {
+        let orig = origin_list[i].clone()
+        let orig_rtt: f64 = rtt_min_by_origin.lookup(orig) ?? observed_min_rtt
+        let add_rtt = std.f64.max(0.0, orig_rtt - observed_min_rtt)
+        additional_rtt_by_origin.insert(orig.clone(), add_rtt)
+        if resp_summaries.lookup(orig) is .Some(rs) {
+            server_response_time_by_origin.insert(orig.clone(), rs.median)
+        }
+    }
+
+    let tp_opt = lantern_estimate_throughput(requests)
+    let has_tp = tp_opt.is_some()
+    let tp_bps: f64 = tp_opt ?? 0.0
+
+    LanternNetworkAnalysis {
+        throughput_bps: tp_bps
+        has_throughput: has_tp
+        rtt_ms: observed_min_rtt
+        additional_rtt_by_origin: additional_rtt_by_origin
+        server_response_time_by_origin: server_response_time_by_origin
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DNSCache (exact port of DNSCache.js)
+// ---------------------------------------------------------------------------
+
+pub struct LanternDnsCache {
+    pub rtt: f64
+    pub resolved_domains: Map<str, f64>
+}
+
+pub fn lantern_dns_cache_new(rtt_ms: f64) -> LanternDnsCache {
+    LanternDnsCache {
+        rtt: rtt_ms
+        resolved_domains: Map.new()
+    }
+}
+
+pub fn lantern_dns_time_until_resolution(
+    mut cache: LanternDnsCache,
+    host: str,
+    requested_at: f64,
+    should_update_cache: bool,
+) -> f64 {
+    let time_until: f64 = cache.rtt * LANTERN_DNS_RTT_MULTIPLIER
+    if cache.resolved_domains.lookup(host) is .Some(cached_resolved_at) {
+        let rem = std.f64.max(cached_resolved_at - requested_at, 0.0)
+        if rem < time_until {
+            time_until = rem
+        }
+    }
+    let resolved_at = requested_at + time_until
+    if should_update_cache {
+        if cache.resolved_domains.lookup(host) is .Some(prev) {
+            if resolved_at < prev {
+                cache.resolved_domains.insert(host.clone(), resolved_at)
+            }
+        } else {
+            cache.resolved_domains.insert(host.clone(), resolved_at)
+        }
+    }
+    time_until
+}
+
+// ---------------------------------------------------------------------------
+// TCPConnection (exact port of TCPConnection.js)
+// ---------------------------------------------------------------------------
+
+pub struct LanternTcpConnection {
+    pub origin: str
+    pub warmed: bool
+    pub ssl: bool
+    pub multiplexed: bool
+    pub rtt: f64
+    pub throughput: f64
+    pub server_latency: f64
+    pub congestion_window: i64
+    pub h2_overflow_bytes_downloaded: f64
+}
+
+@derive(Copy)
+pub struct LanternConnectionTiming {
+    pub dns_resolution_time: f64
+    pub connection_time: f64
+    pub ssl_time: f64
+    pub time_to_first_byte: f64
+}
+
+@derive(Copy)
+pub struct LanternDownloadResult {
+    pub round_trips: u64
+    pub time_elapsed: f64
+    pub bytes_downloaded: f64
+    pub extra_bytes_downloaded: f64
+    pub congestion_window: i64
+    pub timing: LanternConnectionTiming
+}
+
+pub fn lantern_empty_conn_timing() -> LanternConnectionTiming {
+    LanternConnectionTiming {
+        dns_resolution_time: 0.0
+        connection_time: 0.0
+        ssl_time: 0.0
+        time_to_first_byte: 0.0
+    }
+}
+
+pub fn lantern_tcp_max_saturated_conns(rtt_ms: f64, available_throughput_bps: f64) -> u64 {
+    let safe_rtt = std.f64.max(rtt_ms, LANTERN_MIN_OBSERVED_RTT_MS)
+    let rtts_per_sec = 1000.0 / safe_rtt
+    let bytes_per_sec = rtts_per_sec * LANTERN_TCP_SEGMENT_SIZE
+    let min_throughput_per_req = bytes_per_sec * 8.0
+    let count = std.f64.floor(available_throughput_bps / std.f64.max(min_throughput_per_req, 1.0))
+    if count < 1.0 {
+        1
+    } else {
+        count.to_u64()
+    }
+}
+
+pub fn lantern_tcp_max_cwnd_segments(conn: LanternTcpConnection) -> i64 {
+    let bytes_per_sec = conn.throughput / 8.0
+    let seconds_per_rtt = conn.rtt / 1000.0
+    let bytes_per_rtt = bytes_per_sec * seconds_per_rtt
+    let segs = std.f64.floor(bytes_per_rtt / LANTERN_TCP_SEGMENT_SIZE).to_i64()
+    if segs < 0 { 0 } else { segs }
+}
+
+// Exact TCPConnection.simulateDownloadUntil from Google Lighthouse Lantern.
+// When `is_serial_h2_hop` is true on a warm multiplexed connection (request queued
+// at exact completion of its dependency, not pipelined), server processing time is
+// preserved so serial dependency waterfalls reflect server latency.
+pub fn lantern_tcp_simulate_download_until(
+    conn: LanternTcpConnection,
+    bytes_in: f64,
+    time_already_elapsed: f64,
+    maximum_time_to_elapse: f64,
+    dns_resolution_time: f64,
+    is_serial_h2_hop: bool,
+) -> LanternDownloadResult {
+    let bytes_to_download: f64 = if conn.multiplexed {
+        bytes_in - conn.h2_overflow_bytes_downloaded
+    } else {
+        bytes_in
+    }
+    let two_way = std.f64.max(conn.rtt, LANTERN_MIN_OBSERVED_RTT_MS)
+    let one_way = two_way * 0.5
+    let max_cwnd = lantern_tcp_max_cwnd_segments(conn)
+
+    let handshake_and_request: f64 = if !conn.warmed {
+        dns_resolution_time + 1.5 * two_way + (if conn.ssl { two_way } else { 0.0 })
+    } else {
+        one_way
+    }
+    let round_trips: u64 = lantern_ceil(handshake_and_request / two_way).to_u64()
+    let time_to_first_byte: f64 = if conn.warmed && conn.multiplexed {
+        0.0
+    } else {
+        handshake_and_request + conn.server_latency + one_way
+    }
+    let h2_serial_srv: f64 = if conn.warmed && conn.multiplexed && is_serial_h2_hop {
+        std.f64.max(conn.server_latency - time_already_elapsed, 0.0)
+    } else {
+        0.0
+    }
+
+    let time_elapsed_for_ttfb = std.f64.max(time_to_first_byte - time_already_elapsed, 0.0)
+    let max_dl_time = maximum_time_to_elapse - time_elapsed_for_ttfb - h2_serial_srv
+
+    let cwnd: i64 = if conn.congestion_window < max_cwnd {
+        conn.congestion_window
+    } else {
+        max_cwnd
+    }
+    let total_bytes_downloaded: f64 = 0.0
+    if time_elapsed_for_ttfb > 0.0 {
+        let eff_cwnd = if cwnd < 0 { 0 } else { cwnd }
+        total_bytes_downloaded = eff_cwnd.to_f64() * LANTERN_TCP_SEGMENT_SIZE
+    } else {
+        round_trips = 0
+    }
+
+    let dl_time_elapsed: f64 = 0.0
+    let bytes_remaining = bytes_to_download - total_bytes_downloaded
+    let guard: u64 = 0
+    while bytes_remaining > 0.0 && dl_time_elapsed <= max_dl_time && guard < 100000 {
+        round_trips += 1
+        dl_time_elapsed = dl_time_elapsed + two_way
+        let doubled = cwnd * 2
+        let capped = if doubled < max_cwnd { doubled } else { max_cwnd }
+        cwnd = if capped < 1 { 1 } else { capped }
+        let bytes_in_win = cwnd.to_f64() * LANTERN_TCP_SEGMENT_SIZE
+        total_bytes_downloaded = total_bytes_downloaded + bytes_in_win
+        bytes_remaining = bytes_remaining - bytes_in_win
+        guard += 1
+    }
+
+    let time_elapsed = time_elapsed_for_ttfb + h2_serial_srv + dl_time_elapsed
+    let extra_bytes: f64 = if conn.multiplexed {
+        std.f64.max(total_bytes_downloaded - bytes_to_download, 0.0)
+    } else {
+        0.0
+    }
+    let bytes_downloaded = std.f64.max(std.f64.min(total_bytes_downloaded, bytes_to_download), 0.0)
+
+    let timing = if !conn.warmed {
+        LanternConnectionTiming {
+            dns_resolution_time: dns_resolution_time
+            connection_time: std.f64.max(0.0, handshake_and_request - dns_resolution_time)
+            ssl_time: if conn.ssl { two_way } else { 0.0 }
+            time_to_first_byte: time_to_first_byte
+        }
+    } else if conn.multiplexed {
+        LanternConnectionTiming {
+            dns_resolution_time: 0.0
+            connection_time: 0.0
+            ssl_time: 0.0
+            time_to_first_byte: time_to_first_byte
+        }
+    } else {
+        LanternConnectionTiming {
+            dns_resolution_time: 0.0
+            connection_time: handshake_and_request
+            ssl_time: 0.0
+            time_to_first_byte: time_to_first_byte
+        }
+    }
+
+    LanternDownloadResult {
+        round_trips: round_trips
+        time_elapsed: time_elapsed
+        bytes_downloaded: bytes_downloaded
+        extra_bytes_downloaded: extra_bytes
+        congestion_window: cwnd
+        timing: timing
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ConnectionPool (exact port of ConnectionPool.js)
+// ---------------------------------------------------------------------------
+
+pub struct LanternConnectionPool {
+    pub connections: Vec<LanternTcpConnection>
+    pub in_use: Vec<bool>
+    pub conn_by_node: Map<u64, u64>
+}
+
+pub fn lantern_pool_new(
+    requests: Vec<NetworkRequest>,
+    active_req_indices: Vec<u64>,
+    base_rtt_ms: f64,
+    base_throughput_bps: f64,
+    analysis: LanternNetworkAnalysis,
+) -> LanternConnectionPool {
+    // Build sub-slice of active requests for coarse reuse estimation
+    let active_reqs: Vec<NetworkRequest> = []
+    for i in 0..active_req_indices.len() {
+        let ri = active_req_indices[i]
+        if ri < requests.len() {
+            active_reqs.push(requests[ri].clone())
+        }
+    }
+    let reused = lantern_estimate_connection_reused(active_reqs, true)
+
+    let origin_list: Vec<str> = []
+    let origin_seen: Set<str> = Set.new()
+    for i in 0..active_reqs.len() {
+        let orig = url_origin(active_reqs[i].url)
+        if orig.is_empty() || orig.starts_with("chrome-extension:") {
+            continue
+        }
+        if !origin_seen.contains(orig) {
+            let _ = origin_seen.insert(orig.clone())
+            origin_list.push(orig.clone())
+        }
+    }
+
+    let conns: Vec<LanternTcpConnection> = []
+    let in_use: Vec<bool> = []
+
+    for oi in 0..origin_list.len() {
+        let orig = origin_list[oi].clone()
+        let add_rtt: f64 = analysis.additional_rtt_by_origin.lookup(orig) ?? 0.0
+        let srv_time: f64 = analysis.server_response_time_by_origin.lookup(orig) ?? LANTERN_DEFAULT_SERVER_RESPONSE_TIME_MS
+        let orig_conns: Vec<LanternTcpConnection> = []
+
+        for i in 0..active_reqs.len() {
+            if url_origin(active_reqs[i].url) != orig {
+                continue
+            }
+            if reused[i] {
+                continue
+            }
+            let r = active_reqs[i]
+            let is_tls = lantern_is_tls_request(r)
+            let is_mux = lantern_is_multiplexed_proto(r.protocol)
+            orig_conns.push(LanternTcpConnection {
+                origin: orig.clone()
+                warmed: false
+                ssl: is_tls
+                multiplexed: is_mux
+                rtt: base_rtt_ms + add_rtt
+                throughput: base_throughput_bps
+                server_latency: srv_time
+                congestion_window: LANTERN_INITIAL_CWND
+                h2_overflow_bytes_downloaded: 0.0
+            })
+        }
+
+        // Fallback in case all requests for this origin were marked reused
+        if orig_conns.is_empty() {
+            for i in 0..active_reqs.len() {
+                if url_origin(active_reqs[i].url) != orig {
+                    continue
+                }
+                let r = active_reqs[i]
+                orig_conns.push(LanternTcpConnection {
+                    origin: orig.clone()
+                    warmed: false
+                    ssl: lantern_is_tls_request(r)
+                    multiplexed: lantern_is_multiplexed_proto(r.protocol)
+                    rtt: base_rtt_ms + add_rtt
+                    throughput: base_throughput_bps
+                    server_latency: srv_time
+                    congestion_window: LANTERN_INITIAL_CWND
+                    h2_overflow_bytes_downloaded: 0.0
+                })
+                break
+            }
+        }
+
+        if !orig_conns.is_empty() {
+            let proto_conn = orig_conns[0].clone()
+            let min_conns: u64 = if proto_conn.multiplexed { 1 } else { LANTERN_CONNECTIONS_PER_ORIGIN }
+            while orig_conns.len() < min_conns {
+                orig_conns.push(proto_conn.clone())
+            }
+            for k in 0..orig_conns.len() {
+                conns.push(orig_conns[k].clone())
+                in_use.push(false)
+            }
+        }
+    }
+
+    LanternConnectionPool {
+        connections: conns
+        in_use: in_use
+        conn_by_node: Map.new()
+    }
+}
+
+// Acquire available connection for `origin` with the largest congestion window
+// (exact ConnectionPool.acquire / findAvailableConnectionWithLargestCongestionWindow).
+pub fn lantern_pool_acquire(
+    mut pool: LanternConnectionPool,
+    node_id: u64,
+    origin: str,
+) -> Option<u64> {
+    if pool.conn_by_node.contains(node_id) {
+        return pool.conn_by_node.lookup(node_id)
+    }
+    let best_idx: i64 = -1
+    let best_cwnd: i64 = -1000000000
+    for i in 0..pool.connections.len() {
+        if pool.in_use[i] {
+            continue
+        }
+        if pool.connections[i].origin != origin {
+            continue
+        }
+        let cwnd = pool.connections[i].congestion_window
+        if cwnd > best_cwnd {
+            best_cwnd = cwnd
+            best_idx = i.to_i64()
+        }
+    }
+    if best_idx < 0 {
+        return .None
+    }
+    let ci = best_idx.to_u64()
+    pool.in_use[ci] = true
+    pool.conn_by_node.insert(node_id, ci)
+    .Some(ci)
+}
+
+pub fn lantern_pool_active_conn(pool: LanternConnectionPool, node_id: u64) -> Option<u64> {
+    pool.conn_by_node.lookup(node_id)
+}
+
+pub fn lantern_pool_release(mut pool: LanternConnectionPool, node_id: u64) {
+    if pool.conn_by_node.remove(node_id) is .Some(ci) {
+        if ci < pool.in_use.len() {
+            pool.in_use[ci] = false
+        }
+    }
+}

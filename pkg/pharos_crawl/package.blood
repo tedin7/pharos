@@ -1,0 +1,8 @@
+Package {
+    name: "pharos_crawl"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "pharos_core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

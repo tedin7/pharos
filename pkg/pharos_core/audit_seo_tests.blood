@@ -1,0 +1,149 @@
+namespace pharos_core
+
+priv fn seo_find(audits: Vec<AuditResult>, id: str) -> AuditResult {
+    let i: u64 = 0
+    while i < audits.len() {
+        if audits[i].id == id {
+            return audits[i].clone()
+        }
+        i += 1
+    }
+    make_na_audit("MISSING", "", "", .Seo, 0)
+}
+
+priv fn seo_passed(audits: Vec<AuditResult>, id: str) -> bool {
+    if outcome_score(seo_find(audits, id).outcome) is .Some(s) {
+        s >= 0.99
+    } else {
+        false
+    }
+}
+
+priv fn seo_failed(audits: Vec<AuditResult>, id: str) -> bool {
+    if outcome_score(seo_find(audits, id).outcome) is .Some(s) {
+        s < 0.5
+    } else {
+        false
+    }
+}
+
+test "run_seo_audits returns all 16 audits and passes well-formed SEO page" {
+    let snap = empty_snapshot("https://example.com/")
+    snap.status_code = 200
+    snap.has_robots_txt = true
+    snap.robots_txt_valid = true
+    snap.sitemap_valid = true
+    snap.html = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>Pharos SEO Guide</title>
+  <meta name="description" content="Complete technical SEO checklist.">
+  <meta name="robots" content="index, follow">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta property="og:title" content="Pharos SEO Guide">
+  <meta property="og:description" content="Complete technical SEO checklist.">
+  <meta property="og:image" content="https://example.com/card.png">
+  <link rel="canonical" href="https://example.com/seo-guide">
+  <link rel="alternate" hreflang="en" href="https://example.com/seo-guide">
+  <link rel="alternate" hreflang="it-IT" href="https://example.com/it/seo-guide">
+  <link rel="alternate" hreflang="x-default" href="https://example.com/seo-guide">
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","headline":"Pharos SEO"}</script>
+</head>
+<body>
+  <main>
+    <h1>SEO Guide</h1>
+    <img src="/diagram.webp" alt="Architecture diagram" width="600" height="300">
+    <a href="/pricing">View Pharos pricing plans</a>
+  </main>
+</body>
+</html>
+"""
+    let enriched = enrich_snapshot_from_html(snap)
+    let audits = run_seo_audits(enriched)
+    assert audits.len() == 16
+    assert seo_passed(audits, "is-crawlable")
+    assert seo_passed(audits, "robots-txt")
+    assert seo_passed(audits, "http-status-code")
+    assert seo_passed(audits, "canonical")
+    assert seo_passed(audits, "hreflang")
+    assert seo_passed(audits, "crawlable-anchors")
+    assert seo_passed(audits, "link-text")
+    assert seo_passed(audits, "sitemap-valid")
+    assert seo_passed(audits, "document-title")
+    assert seo_passed(audits, "meta-description")
+    assert seo_passed(audits, "viewport")
+    assert seo_passed(audits, "font-size")
+    assert seo_passed(audits, "tap-targets")
+    assert seo_passed(audits, "image-alt")
+    assert seo_passed(audits, "structured-data-jsonld")
+    assert seo_passed(audits, "open-graph-meta")
+}
+
+test "run_seo_audits catches noindex, invalid canonical, bad hreflang, generic links, malformed json-ld" {
+    let snap = empty_snapshot("https://example.com/bad")
+    snap.status_code = 404
+    snap.has_robots_txt = true
+    snap.robots_txt_valid = false
+    snap.sitemap_valid = false
+    snap.headers = [HeaderEntry { name: "X-Robots-Tag", value: "googlebot: noindex" }]
+    snap.html = """
+<html>
+<head>
+  <link rel="canonical" href="/relative-not-allowed">
+  <link rel="alternate" hreflang="not_a_lang" href="relative-bad">
+  <script type="application/ld+json">{bad json</script>
+</head>
+<body>
+  <p style="font-size: 9px;">Tiny unreadable text</p>
+  <a href="/next" style="width: 20px; height: 20px;">Click here!</a>
+  <a href="javascript:void(0)">Broken</a>
+  <img src="/no-alt.png">
+</body>
+</html>
+"""
+    let enriched = enrich_snapshot_from_html(snap)
+    let audits = run_seo_audits(enriched)
+    assert audits.len() == 16
+    assert seo_failed(audits, "is-crawlable")
+    assert seo_failed(audits, "robots-txt")
+    assert seo_failed(audits, "http-status-code")
+    assert seo_failed(audits, "canonical")
+    assert seo_failed(audits, "hreflang")
+    assert seo_failed(audits, "crawlable-anchors")
+    assert seo_failed(audits, "link-text")
+    assert seo_failed(audits, "sitemap-valid")
+    assert seo_failed(audits, "document-title")
+    assert seo_failed(audits, "meta-description")
+    assert seo_failed(audits, "viewport")
+    assert seo_failed(audits, "font-size")
+    assert seo_failed(audits, "tap-targets")
+    assert seo_failed(audits, "image-alt")
+    assert seo_failed(audits, "structured-data-jsonld")
+    assert seo_failed(audits, "open-graph-meta")
+}
+
+test "run_seo_audits handles desktop tap-targets NA and JSON-LD missing @context" {
+    let snap = empty_snapshot("https://example.com/")
+    snap.form_factor = .Desktop
+    snap.html = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>Desktop Page</title>
+  <meta name="description" content="Desc">
+  <meta name="viewport" content="width=device-width">
+  <script type="application/ld+json">{"name":"Missing schema keys"}</script>
+</head>
+<body><main><h1>Hello</h1></main></body>
+</html>
+"""
+    let enriched = enrich_snapshot_from_html(snap)
+    let audits = run_seo_audits(enriched)
+    assert audits.len() == 16
+    assert seo_find(audits, "tap-targets").display_mode == .NotApplicable
+    assert seo_find(audits, "canonical").display_mode == .NotApplicable
+    assert seo_passed(audits, "hreflang")
+    assert seo_failed(audits, "structured-data-jsonld")
+}
+

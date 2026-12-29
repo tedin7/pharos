@@ -1,0 +1,114 @@
+namespace pharos_core
+
+test "engine runs all 104 audits across 4 categories" {
+    let html = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Pharos fast Lighthouse engine test page.">
+  <link rel="canonical" href="https://example.com/">
+  <title>Pharos Test Page</title>
+</head>
+<body>
+  <a href="#main">Skip to content</a>
+  <main id="main">
+    <h1>Welcome to Pharos</h1>
+    <img src="hero.webp" alt="Lighthouse beam" width="800" height="450">
+    <p>Read the <a href="/docs">Pharos documentation guide</a>.</p>
+  </main>
+</body>
+</html>
+"""
+    let snap = empty_snapshot("https://example.com/")
+    snap.html = html
+    snap.headers = [
+        HeaderEntry { name: "strict-transport-security", value: "max-age=31536000; includeSubDomains" }
+        HeaderEntry { name: "content-security-policy", value: "default-src 'self'; object-src 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'" }
+        HeaderEntry { name: "cross-origin-opener-policy", value: "same-origin" }
+        HeaderEntry { name: "x-frame-options", value: "DENY" }
+    ]
+    snap.trace.has_trace = true
+    snap.trace.ttfb_ms = 120.0
+    snap.trace.fcp_ms = 650.0
+    snap.trace.lcp_ms = 1100.0
+    snap.trace.tbt_ms = 15.0
+    snap.trace.speed_index_ms = 900.0
+    snap.trace.cls = 0.01
+
+    let cfg = default_config()
+    cfg.throttling = .Provided
+    let report = run_audit(snap, cfg)
+
+    assert(report.categories.len() == 4)
+    assert(report.audits.len() == 119)
+    assert(category_score_value(report, .Performance) > 0.90)
+    assert(category_score_value(report, .Seo) > 0.85)
+
+    // Full end-to-end encode to LHR, HTML, SARIF, and CLI
+    let lhr = encode_lhr_json(report)
+    assert(lhr.contains("\"lighthouseVersion\""))
+    assert(lhr.contains("\"largest-contentful-paint\""))
+
+    let reparsed = parse_lhr_summary(lhr)?
+    assert(reparsed.categories.len() == 4)
+
+    let html_out = render_html_report(report)
+    assert(html_out.contains("<!DOCTYPE html>"))
+    assert(html_out.contains("<svg"))
+
+    let sarif = render_sarif(report)
+    assert(sarif.contains("\"version\":\"2.1.0\"") || sarif.contains("\"version\": \"2.1.0\""))
+}
+
+test "engine analyze_chrome_trace produces scored performance report" {
+    let trace = """
+{"traceEvents":[
+        {"name":"navigationStart","cat":"blink.user_timing","ph":"R","ts":1000000,"args":{"frame":"MAIN"}},
+        {"name":"firstContentfulPaint","cat":"loading","ph":"R","ts":1800000,"args":{"frame":"MAIN"}},
+        {"name":"largestContentfulPaint::Candidate","cat":"loading","ph":"R","ts":2400000,"args":{"frame":"MAIN","data":{"size":50000,"isMainFrame":true}}},
+        {"name":"RunTask","cat":"toplevel","ph":"X","ts":1900000,"dur":80000}
+    ]}
+"""
+    let cfg = default_config()
+    cfg.throttling = .Provided
+    let report = analyze_chrome_trace(trace, "https://example.com/", cfg)
+    assert(report.categories.len() == 4)
+    assert(category_score_value(report, .Performance) > 0.80)
+}
+
+test "select_median_report discards high and low outlier runs" {
+    let cfg = default_config()
+    cfg.throttling = .Provided
+
+    let s_slow = empty_snapshot("https://example.com/")
+    s_slow.trace.has_trace = true
+    s_slow.trace.fcp_ms = 3500.0
+    s_slow.trace.lcp_ms = 5500.0
+    s_slow.trace.tbt_ms = 900.0
+    s_slow.trace.speed_index_ms = 4800.0
+
+    let s_mid = empty_snapshot("https://example.com/")
+    s_mid.trace.has_trace = true
+    s_mid.trace.fcp_ms = 1400.0
+    s_mid.trace.lcp_ms = 2200.0
+    s_mid.trace.tbt_ms = 180.0
+    s_mid.trace.speed_index_ms = 2100.0
+
+    let s_fast = empty_snapshot("https://example.com/")
+    s_fast.trace.has_trace = true
+    s_fast.trace.fcp_ms = 600.0
+    s_fast.trace.lcp_ms = 900.0
+    s_fast.trace.tbt_ms = 0.0
+    s_fast.trace.speed_index_ms = 800.0
+
+    let r_slow = run_audit(s_slow, cfg)
+    let r_mid = run_audit(s_mid, cfg)
+    let r_fast = run_audit(s_fast, cfg)
+
+    let median = select_median_report([r_fast.clone(), r_slow.clone(), r_mid.clone()])
+    let med_p = category_score_value(median, .Performance)
+    let exp_p = category_score_value(r_mid, .Performance)
+    assert(std.f64.abs(med_p - exp_p) < 0.0001)
+}

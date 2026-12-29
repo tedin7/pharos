@@ -1,0 +1,148 @@
+namespace pharos_core
+
+fn trace_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "trace_parse_wrapped_object_full" {
+    let json = r#"{
+        "traceEvents": [
+            {"name":"navigationStart","ph":"R","ts":1000000},
+            {"name":"ResourceReceiveResponse","ph":"i","ts":1200000},
+            {"name":"ParseHTML","ph":"X","ts":1210000,"dur":40000},
+            {"name":"firstContentfulPaint","ph":"R","ts":1800000},
+            {"name":"firstMeaningfulPaint","ph":"R","ts":2000000},
+            {"name":"largestContentfulPaint::Candidate","ph":"R","ts":2100000,"args":{"data":{"size":12000,"url":"https://example.com/a.jpg","nodeName":"IMG","isMainFrame":true,"candidateIndex":1}}},
+            {"name":"largestContentfulPaint::Candidate","ph":"R","ts":2600000,"args":{"data":{"size":64000,"url":"https://example.com/hero.webp","nodeName":"IMG#hero","isMainFrame":true,"candidateIndex":2}}},
+            {"name":"RunTask","ph":"X","ts":1500000,"dur":120000},
+            {"name":"RunTask","ph":"X","ts":1900000,"dur":180000},
+            {"name":"EvaluateScript","ph":"X","ts":1905000,"dur":150000,"args":{"data":{"url":"https://example.com/app.js"}}},
+            {"name":"RunTask","ph":"X","ts":2300000,"dur":90000},
+            {"name":"Layout","ph":"X","ts":2310000,"dur":35000},
+            {"name":"Paint","ph":"X","ts":2350000,"dur":20000},
+            {"name":"MinorGC","ph":"X","ts":2400000,"dur":15000},
+            {"name":"LayoutShift","ph":"I","ts":1850000,"args":{"data":{"score":0.08,"had_recent_input":false,"is_main_frame":true,"impacted_nodes":[{"debug_name":"DIV#banner"}]}}},
+            {"name":"LayoutShift","ph":"I","ts":2100000,"args":{"data":{"score":0.06,"had_recent_input":false,"is_main_frame":true}}},
+            {"name":"LayoutShift","ph":"I","ts":2200000,"args":{"data":{"score":0.40,"had_recent_input":true,"is_main_frame":true}}},
+            {"name":"LayoutShift","ph":"I","ts":4500000,"args":{"data":{"score":0.05,"had_recent_input":false,"is_main_frame":true}}}
+        ]
+    }"#
+
+    let m = parse_chrome_trace(json)
+    assert m.has_trace
+    assert trace_approx(m.nav_start_ms, 1000.0, 1e-6)
+    assert trace_approx(m.ttfb_ms, 200.0, 1e-6)
+    assert trace_approx(m.fcp_ms, 800.0, 1e-6)
+    assert trace_approx(m.fmp_ms, 1000.0, 1e-6)
+    assert trace_approx(m.lcp_ms, 1600.0, 1e-6)
+    assert m.lcp_url == "https://example.com/hero.webp"
+    assert m.lcp_selector == "IMG#hero"
+    // W3C session window CLS: window1 = 0.08 + 0.06 = 0.14 (skipping 0.40 had_recent_input); window2 at +2400ms gap = 0.05 -> max = 0.14
+    assert trace_approx(m.cls, 0.14, 1e-6)
+    assert m.layout_shifts.len() == 4
+    assert m.layout_shifts[0].selector == "DIV#banner"
+    // Long tasks: 3 tasks (>50ms); only the 2 after FCP (800ms) count toward TBT:
+    // task at 900ms (dur 180ms -> 130ms blocking) + task at 1300ms (dur 90ms -> 40ms blocking) = 170ms
+    assert m.long_tasks.len() == 3
+    assert trace_approx(m.tbt_ms, 170.0, 1e-6)
+    assert trace_approx(m.max_potential_fid_ms, 180.0, 1e-6)
+    assert trace_approx(m.total_bootup_ms, 150.0, 1e-6)
+    // Script attribution on task at 900ms
+    assert m.long_tasks[1].script_url == "https://example.com/app.js"
+    assert m.main_thread_slices.len() >= 5
+}
+
+test "trace_parse_raw_array_and_session_window_5s_cap" {
+    // 6 shifts separated by 900ms each -> window caps at 5000ms span
+    // t=0, 900, 1800, 2700, 3600, 4500 (6 shifts in [0, 4500] = 6*0.05 = 0.30)
+    // t=5400 starts new window (5400 - 0 > 5000) -> 0.05
+    let json = r#"[
+        {"name":"navigationStart","ph":"R","ts":0},
+        {"name":"firstContentfulPaint","ph":"R","ts":100000},
+        {"name":"LayoutShift","ph":"I","ts":100000,"args":{"data":{"score":0.05,"had_recent_input":false}}},
+        {"name":"LayoutShift","ph":"I","ts":1000000,"args":{"data":{"score":0.05,"had_recent_input":false}}},
+        {"name":"LayoutShift","ph":"I","ts":1900000,"args":{"data":{"score":0.05,"had_recent_input":false}}},
+        {"name":"LayoutShift","ph":"I","ts":2800000,"args":{"data":{"score":0.05,"had_recent_input":false}}},
+        {"name":"LayoutShift","ph":"I","ts":3700000,"args":{"data":{"score":0.05,"had_recent_input":false}}},
+        {"name":"LayoutShift","ph":"I","ts":4600000,"args":{"data":{"score":0.05,"had_recent_input":false}}},
+        {"name":"LayoutShift","ph":"I","ts":5500000,"args":{"data":{"score":0.05,"had_recent_input":false}}}
+    ]"#
+    let m = parse_chrome_trace(json)
+    assert m.has_trace
+    assert trace_approx(m.cls, 0.30, 1e-6)
+}
+
+test "trace_parse_malformed_and_partial_graceful" {
+    let m1 = parse_chrome_trace("")
+    assert !m1.has_trace
+
+    let m2 = parse_chrome_trace("not json at all {{{")
+    assert !m2.has_trace
+
+    let m3 = parse_chrome_trace(r#"{"other": 123}"#)
+    assert !m3.has_trace
+
+    // Truncated trace mid-array still preserves already-parsed valid events without trapping
+    let m4 = parse_chrome_trace(r#"{"traceEvents":[{"name":"navigationStart","ph":"R","ts":500000},{"name":"firstContentfulPaint","ph":"R","ts":900000},{"name":"broken""#)
+    assert m4.has_trace
+    assert trace_approx(m4.fcp_ms, 400.0, 1e-6)
+}
+
+test "trace_straddling_fcp_task_and_out_of_order_shifts" {
+    // Task starts at 450ms, dur 150ms (ends 600ms); FCP at 500ms -> post-FCP portion is 100ms -> 50ms blocking
+    // Out-of-order layout shifts at 1400ms (0.04) and 900ms (0.07) -> gap 500ms -> same session window = 0.11
+    let json = r#"[
+        {"name":"navigationStart","ph":"R","ts":0},
+        {"name":"firstContentfulPaint","ph":"R","ts":500000},
+        {"name":"RunTask","ph":"X","ts":450000,"dur":150000},
+        {"name":"EvaluateScript","ph":"X","ts":460000,"dur":80000,"args":{"data":{"url":"https://example.com/init.js"}}},
+        {"name":"Layout","ph":"X","ts":545000,"dur":30000},
+        {"name":"LayoutShift","ph":"I","ts":1400000,"args":{"data":{"score":0.04,"had_recent_input":false}}},
+        {"name":"LayoutShift","ph":"I","ts":900000,"args":{"data":{"score":0.07,"had_recent_input":false}}}
+    ]"#
+    let m = parse_chrome_trace(json)
+    assert m.has_trace
+    assert trace_approx(m.tbt_ms, 50.0, 1e-6)
+    assert trace_approx(m.cls, 0.11, 1e-6)
+
+    // Verify main-thread breakdown does NOT double-count RunTask (150ms total = 80ms script + 30ms layout + 40ms other)
+    let sum_ms: f64 = 0.0
+    for i in 0..m.main_thread_slices.len() {
+        sum_ms = sum_ms + m.main_thread_slices[i].duration_ms
+    }
+    assert trace_approx(sum_ms, 150.0, 1e-6)
+}
+
+test "trace_cls_ignores_viewport_emulation_had_recent_input_within_500ms" {
+    // Exact Lighthouse crbug.com/1302667 behavior (e.g. vuejs.org):
+    // Initial mobile emulation `viewport` event at 800ms sets had_recent_input=true for shifts
+    // within 500ms (at 950ms and 1200ms). Shifts after 500ms (1400ms) with had_recent_input=true stay excluded.
+    let json = r#"[
+        {"name":"navigationStart","ph":"R","ts":0},
+        {"name":"viewport","ph":"I","ts":800000},
+        {"name":"LayoutShift","ph":"I","ts":950000,"args":{"data":{"score":0.0875,"had_recent_input":true,"is_main_frame":true}}},
+        {"name":"LayoutShift","ph":"I","ts":1200000,"args":{"data":{"score":0.0875,"had_recent_input":true,"is_main_frame":true}}},
+        {"name":"LayoutShift","ph":"I","ts":1400000,"args":{"data":{"score":0.25,"had_recent_input":true,"is_main_frame":true}}}
+    ]"#
+    let m = parse_chrome_trace(json)
+    assert m.has_trace
+    assert trace_approx(m.cls, 0.175, 1e-6)
+}
+
+test "trace_resolves_module_evaluated_via_script_catchup_rundown" {
+    // Exact Chrome 138 ES-module rundown: ModuleEvaluated emits scriptId=13 with document url,
+    // and ScriptCatchup at trace end maps scriptId=13 -> https://vuejs.org/assets/app.js
+    let json = r#"[
+        {"name":"navigationStart","ph":"R","ts":0,"pid":1,"tid":1,"args":{"data":{"documentLoaderURL":"https://vuejs.org/","isOutermostMainFrame":true,"frame":"F1"}}},
+        {"name":"firstContentfulPaint","ph":"R","ts":400000,"pid":1,"tid":1,"args":{"data":{"frame":"F1"}}},
+        {"name":"RunTask","ph":"X","ts":500000,"dur":40000,"pid":1,"tid":1},
+        {"name":"v8.evaluateModule","ph":"X","ts":501000,"dur":35000,"pid":1,"tid":1,"args":{}},
+        {"name":"ModuleEvaluated","ph":"X","ts":502000,"dur":50,"pid":1,"tid":1,"args":{"data":{"scriptId":13,"url":"https://vuejs.org/"}}},
+        {"name":"ScriptCatchup","ph":"I","ts":900000,"pid":1,"tid":1,"args":{"data":{"scriptId":13,"url":"https://vuejs.org/assets/app.js","isModule":true}}}
+    ]"#
+    let m = parse_chrome_trace(json)
+    assert m.has_trace
+    assert m.long_tasks.len() == 1
+    assert m.long_tasks[0].did_eval_script
+    assert m.long_tasks[0].script_url == "https://vuejs.org/assets/app.js"
+}

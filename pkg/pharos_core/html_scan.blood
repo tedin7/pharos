@@ -1,0 +1,1684 @@
+namespace pharos_core
+
+// Fast linear-time single-pass HTML scanner and PageSnapshot enricher.
+// Pure, caps: [], zero regex backtracking, O(N) in input size.
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_tag_name_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 45 || b == 58 || b == 95
+}
+
+priv fn is_attr_name_byte(b: u8) -> bool {
+    !is_ascii_ws(b) && b != 61 && b != 62 && b != 47 && b != 60 && b != 34 && b != 39
+}
+
+pub fn slice_str(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else { end }
+    if a >= b {
+        return ""
+    }
+    let ca = s.floor_char_boundary(a)
+    let cb = s.floor_char_boundary(b)
+    if ca >= cb {
+        return ""
+    }
+    let out = std.text.Builder.new()
+    out.push_str(s[ca..cb])
+    out.finish()
+}
+
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let n = s.len()
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    let in_ws = false
+    let started = false
+    while i < n {
+        let b = s.byte(i)
+        if is_ascii_ws(b) {
+            if started {
+                in_ws = true
+            }
+            i += 1
+        } else {
+            if in_ws {
+                out.push_byte(32)
+                in_ws = false
+            }
+            started = true
+            if b < 128 {
+                out.push_byte(b)
+                i += 1
+            } else {
+                let dec = std.text.decode_char(s, i)
+                out.push_char(dec.c)
+                i += dec.len
+            }
+        }
+    }
+    out.finish()
+}
+
+pub fn decode_html_entities(s: str) -> str {
+    if !s.contains("&") {
+        return s.clone()
+    }
+    let n = s.len()
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 38 {
+            if std.text.matches_at(s, i, "&amp;") {
+                out.push_byte(38)
+                i += 5
+            } else if std.text.matches_at(s, i, "&lt;") {
+                out.push_byte(60)
+                i += 4
+            } else if std.text.matches_at(s, i, "&gt;") {
+                out.push_byte(62)
+                i += 4
+            } else if std.text.matches_at(s, i, "&quot;") {
+                out.push_byte(34)
+                i += 6
+            } else if std.text.matches_at(s, i, "&#39;") {
+                out.push_byte(39)
+                i += 5
+            } else if std.text.matches_at(s, i, "&apos;") {
+                out.push_byte(39)
+                i += 6
+            } else if std.text.matches_at(s, i, "&nbsp;") {
+                out.push_byte(32)
+                i += 6
+            } else {
+                out.push_byte(38)
+                i += 1
+            }
+        } else if b < 128 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            out.push_char(dec.c)
+            i += dec.len
+        }
+    }
+    out.finish()
+}
+
+pub fn parse_u64_prefix(s: str) -> Option<u64> {
+    let t = s.trim()
+    let n = t.len()
+    let i: u64 = 0
+    while i < n && is_ascii_digit(t.byte(i)) {
+        i += 1
+    }
+    if i == 0 {
+        return .None
+    }
+    let num_str = slice_str(t, 0, i)
+    let v = try {
+        std.num.parse_u64(num_str)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+pub fn parse_i64_trimmed(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let v = try {
+        std.num.parse_i64(t)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+pub fn parse_f64_prefix(s: str) -> Option<f64> {
+    let t = s.trim()
+    let n = t.len()
+    let i: u64 = 0
+    let seen_dot = false
+    if i < n && (t.byte(i) == 45 || t.byte(i) == 43) {
+        i += 1
+    }
+    let digits: u64 = 0
+    while i < n {
+        let b = t.byte(i)
+        if is_ascii_digit(b) {
+            digits += 1
+            i += 1
+        } else if b == 46 && !seen_dot {
+            seen_dot = true
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 {
+        return .None
+    }
+    let num_str = slice_str(t, 0, i)
+    let v = try {
+        std.num.parse_f64(num_str)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn hex_nibble(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 {
+        .Some((b - 48).to_u64())
+    } else if b >= 65 && b <= 70 {
+        .Some((b - 55).to_u64())
+    } else if b >= 97 && b <= 102 {
+        .Some((b - 87).to_u64())
+    } else {
+        .None
+    }
+}
+
+pub fn parse_css_color(raw: str) -> Option<u64> {
+    let t = ascii_lower(raw.trim())
+    if t.is_empty() {
+        return .None
+    }
+    if t.starts_with("#") {
+        let hex = slice_str(t, 1, t.len())
+        if hex.len() == 3 {
+            let .Some(r) = hex_nibble(hex.byte(0)) else { return .None }
+            let .Some(g) = hex_nibble(hex.byte(1)) else { return .None }
+            let .Some(b) = hex_nibble(hex.byte(2)) else { return .None }
+            let rr = r * 17
+            let gg = g * 17
+            let bb = b * 17
+            return .Some((rr << 16) | (gg << 8) | bb)
+        }
+        if hex.len() == 6 {
+            let .Some(r1) = hex_nibble(hex.byte(0)) else { return .None }
+            let .Some(r2) = hex_nibble(hex.byte(1)) else { return .None }
+            let .Some(g1) = hex_nibble(hex.byte(2)) else { return .None }
+            let .Some(g2) = hex_nibble(hex.byte(3)) else { return .None }
+            let .Some(b1) = hex_nibble(hex.byte(4)) else { return .None }
+            let .Some(b2) = hex_nibble(hex.byte(5)) else { return .None }
+            let rr = (r1 << 4) | r2
+            let gg = (g1 << 4) | g2
+            let bb = (b1 << 4) | b2
+            return .Some((rr << 16) | (gg << 8) | bb)
+        }
+        return .None
+    }
+    if t.starts_with("rgb(") || t.starts_with("rgba(") {
+        let open_pos = try {
+            t.find("(")?
+        } catch {
+            NotFound => return .None
+        }
+        let close_pos = try {
+            t.find(")")?
+        } catch {
+            NotFound => return .None
+        }
+        if close_pos <= open_pos + 1 {
+            return .None
+        }
+        let inner = slice_str(t, open_pos + 1, close_pos)
+        let parts = inner.split(",")
+        if parts.len() < 3 {
+            return .None
+        }
+        let .Some(r) = parse_u64_prefix(parts[0]) else { return .None }
+        let .Some(g) = parse_u64_prefix(parts[1]) else { return .None }
+        let .Some(b) = parse_u64_prefix(parts[2]) else { return .None }
+        let rr = if r > 255 { 255 } else { r }
+        let gg = if g > 255 { 255 } else { g }
+        let bb = if b > 255 { 255 } else { b }
+        return .Some((rr << 16) | (gg << 8) | bb)
+    }
+    if t == "black" { return .Some(0x000000) }
+    if t == "white" { return .Some(0xFFFFFF) }
+    if t == "red" { return .Some(0xFF0000) }
+    if t == "green" { return .Some(0x008000) }
+    if t == "lime" { return .Some(0x00FF00) }
+    if t == "blue" { return .Some(0x0000FF) }
+    if t == "yellow" { return .Some(0xFFFF00) }
+    if t == "gray" || t == "grey" { return .Some(0x808080) }
+    if t == "silver" { return .Some(0xC0C0C0) }
+    if t == "lightgray" || t == "lightgrey" { return .Some(0xD3D3D3) }
+    if t == "darkgray" || t == "darkgrey" { return .Some(0xA9A9A9) }
+    if t == "navy" { return .Some(0x000080) }
+    if t == "teal" { return .Some(0x008080) }
+    if t == "purple" { return .Some(0x800080) }
+    if t == "maroon" { return .Some(0x800000) }
+    if t == "olive" { return .Some(0x808000) }
+    if t == "orange" { return .Some(0xFFA500) }
+    if t == "cyan" || t == "aqua" { return .Some(0x00FFFF) }
+    if t == "magenta" || t == "fuchsia" { return .Some(0xFF00FF) }
+    .None
+}
+
+@derive(Copy)
+priv struct InlineStyleInfo {
+    fg_rgb: u64
+    bg_rgb: u64
+    has_fg: bool
+    has_bg: bool
+    font_size_px: f64
+    has_font_size: bool
+    is_bold: bool
+    width_px: f64
+    height_px: f64
+}
+
+priv fn parse_inline_style(style: str) -> InlineStyleInfo {
+    let info = InlineStyleInfo {
+        fg_rgb: 0
+        bg_rgb: 0
+        has_fg: false
+        has_bg: false
+        font_size_px: 16.0
+        has_font_size: false
+        is_bold: false
+        width_px: 0.0
+        height_px: 0.0
+    }
+    if style.is_empty() {
+        return info
+    }
+    let decls = style.split(";")
+    let i: u64 = 0
+    while i < decls.len() {
+        let d = decls[i].trim()
+        let colon_opt: Option<u64> = try {
+            .Some(d.find(":")?)
+        } catch {
+            NotFound => .None
+        }
+        if colon_opt is .Some(cpos) {
+            let prop = ascii_lower(slice_str(d, 0, cpos).trim())
+            let val = slice_str(d, cpos + 1, d.len()).trim()
+            if prop == "color" {
+                if parse_css_color(val) is .Some(rgb) {
+                    info.fg_rgb = rgb
+                    info.has_fg = true
+                }
+            } else if prop == "background-color" || prop == "background" {
+                let first_tok = val.split(" ")[0]
+                if parse_css_color(val) is .Some(rgb) {
+                    info.bg_rgb = rgb
+                    info.has_bg = true
+                } else if parse_css_color(first_tok) is .Some(rgb2) {
+                    info.bg_rgb = rgb2
+                    info.has_bg = true
+                }
+            } else if prop == "font-size" {
+                if parse_f64_prefix(val) is .Some(sz) {
+                    let vl = ascii_lower(val)
+                    if vl.ends_with("pt") {
+                        info.font_size_px = sz * 1.333333
+                    } else if vl.ends_with("rem") || vl.ends_with("em") {
+                        info.font_size_px = sz * 16.0
+                    } else {
+                        info.font_size_px = sz
+                    }
+                    info.has_font_size = true
+                }
+            } else if prop == "font-weight" {
+                let vl = ascii_lower(val)
+                if vl == "bold" || vl == "bolder" {
+                    info.is_bold = true
+                } else if parse_u64_prefix(vl) is .Some(w) {
+                    if w >= 700 {
+                        info.is_bold = true
+                    }
+                }
+            } else if prop == "width" {
+                if parse_f64_prefix(val) is .Some(w) {
+                    if ascii_lower(val).ends_with("px") {
+                        info.width_px = w
+                    }
+                }
+            } else if prop == "height" {
+                if parse_f64_prefix(val) is .Some(h) {
+                    if ascii_lower(val).ends_with("px") {
+                        info.height_px = h
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    info
+}
+
+pub fn infer_image_format(src: str) -> str {
+    let low = ascii_lower(src.trim())
+    if low.starts_with("data:image/") {
+        let rest = slice_str(low, 11, low.len())
+        let end_semi: u64 = try {
+            rest.find(";")?
+        } catch {
+            NotFound => rest.len()
+        }
+        let end_comma: u64 = try {
+            rest.find(",")?
+        } catch {
+            NotFound => rest.len()
+        }
+        let end = if end_semi < end_comma { end_semi } else { end_comma }
+        let fmt = slice_str(rest, 0, end)
+        if fmt == "svg+xml" { return "svg" }
+        if fmt == "jpg" { return "jpeg" }
+        return fmt
+    }
+    let path_end = low.len()
+    let q_pos: u64 = try {
+        low.find("?")?
+    } catch {
+        NotFound => path_end
+    }
+    let h_pos: u64 = try {
+        low.find("#")?
+    } catch {
+        NotFound => path_end
+    }
+    let cut = if q_pos < h_pos { q_pos } else { h_pos }
+    let path = slice_str(low, 0, cut)
+    if path.ends_with(".webp") { return "webp" }
+    if path.ends_with(".avif") { return "avif" }
+    if path.ends_with(".png") { return "png" }
+    if path.ends_with(".jpg") || path.ends_with(".jpeg") { return "jpeg" }
+    if path.ends_with(".gif") { return "gif" }
+    if path.ends_with(".svg") { return "svg" }
+    if path.ends_with(".ico") { return "ico" }
+    if path.ends_with(".bmp") { return "bmp" }
+    ""
+}
+
+priv fn is_void_element(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" ||
+    tag == "embed" || tag == "hr" || tag == "img" || tag == "input" ||
+    tag == "link" || tag == "meta" || tag == "param" || tag == "source" ||
+    tag == "track" || tag == "wbr"
+}
+
+priv fn is_crawlable_href(raw_href: str, has_href: bool) -> bool {
+    if !has_href {
+        return false
+    }
+    let h = raw_href.trim()
+    if h.is_empty() || h == "#" {
+        return false
+    }
+    let low = ascii_lower(h)
+    if low.starts_with("javascript:") || low.starts_with("file:") || low.starts_with("data:") || low.starts_with("about:") {
+        return false
+    }
+    true
+}
+
+priv fn is_interactive_tag(tag: str) -> bool {
+    tag == "a" || tag == "button" || tag == "input" || tag == "select" || tag == "textarea" || tag == "details" || tag == "summary"
+}
+
+priv fn is_tracked_element(tag: str, attrs: Vec<HeaderEntry>, style_info: InlineStyleInfo) -> bool {
+    if tag == "button" || tag == "iframe" || tag == "frame" || tag == "object" || tag == "svg" ||
+       tag == "ul" || tag == "ol" || tag == "li" || tag == "dl" || tag == "dt" || tag == "dd" ||
+       tag == "td" || tag == "th" || tag == "table" || tag == "main" || tag == "a" || tag == "input" ||
+       tag == "select" || tag == "textarea" || tag == "body" || tag == "img" {
+        return true
+    }
+    if style_info.has_fg && style_info.has_bg {
+        return true
+    }
+    let i: u64 = 0
+    while i < attrs.len() {
+        let k = attrs[i].name
+        if k == "role" || k == "tabindex" || k.starts_with("aria-") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn find_attr(attrs: Vec<HeaderEntry>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < attrs.len() {
+        if attrs[i].name == name {
+            return .Some(attrs[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_attr(attrs: Vec<HeaderEntry>, name: str) -> bool {
+    find_attr(attrs, name).is_some()
+}
+
+priv fn count_font_face_without_display(css: str) -> u64 {
+    let low = ascii_lower(css)
+    let n = low.len()
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < n {
+        let found: Option<u64> = try {
+            .Some(low.find_from("@font-face", pos)?)
+        } catch {
+            NotFound => .None
+        }
+        let .Some(ff_pos) = found else { break }
+        let brace_opt: Option<u64> = try {
+            .Some(low.find_from("{", ff_pos + 10)?)
+        } catch {
+            NotFound => .None
+        }
+        let .Some(open_b) = brace_opt else { break }
+        let close_opt: Option<u64> = try {
+            .Some(low.find_from("}", open_b + 1)?)
+        } catch {
+            NotFound => .None
+        }
+        let .Some(close_b) = close_opt else { break }
+        let block = slice_str(low, open_b + 1, close_b)
+        if !block.contains("font-display") {
+            count += 1
+        }
+        pos = close_b + 1
+    }
+    count
+}
+
+priv fn estimate_unminified_bytes(src: str) -> u64 {
+    let n = src.len()
+    if n < 256 {
+        return 0
+    }
+    let redundant: u64 = 0
+    let prev_ws = false
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == 10 || b == 13 || b == 9 {
+            redundant += 1
+            prev_ws = true
+            i += 1
+        } else if b == 32 {
+            if prev_ws {
+                redundant += 1
+            }
+            prev_ws = true
+            i += 1
+        } else if b == 47 && i + 1 < n && src.byte(i + 1) == 42 {
+            let end_opt: Option<u64> = try {
+                .Some(src.find_from("*/", i + 2)?)
+            } catch {
+                NotFound => .None
+            }
+            if end_opt is .Some(end_c) {
+                redundant += (end_c + 2) - i
+                i = end_c + 2
+                prev_ws = false
+            } else {
+                i += 1
+            }
+        } else {
+            prev_ws = false
+            i += 1
+        }
+    }
+    if redundant * 10 >= n {
+        redundant
+    } else {
+        0
+    }
+}
+
+priv fn extract_charset_from_content_type(ct: str) -> str {
+    let low = ascii_lower(ct)
+    let pos_opt: Option<u64> = try {
+        .Some(low.find("charset=")?)
+    } catch {
+        NotFound => .None
+    }
+    let .Some(p) = pos_opt else { return "" }
+    let rest = slice_str(low, p + 8, low.len()).trim()
+    let end: u64 = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == 59 || is_ascii_ws(b) || b == 34 || b == 39 {
+            break
+        }
+        end += 1
+    }
+    slice_str(rest, 0, end)
+}
+
+priv struct OpenFrame {
+    tag: str
+    role: str
+    child_count: u64
+    child_tags: Vec<str>
+    child_roles: Vec<str>
+    aria_hidden: bool
+    elem_idx: Option<u64>
+    link_idx: Option<u64>
+    heading_idx: Option<u64>
+    in_label: bool
+    in_title: bool
+    in_svg: bool
+    svg_elem_idx: Option<u64>
+    table_cell_ids: Vec<str>
+    table_td_elem_idxs: Vec<u64>
+}
+
+priv fn join_csv(items: Vec<str>) -> str {
+    std.text.join(items, ",")
+}
+
+priv fn finalize_frame(frame: OpenFrame, mut dom: DomSummary) {
+    if frame.elem_idx is .Some(idx) {
+        if idx < dom.elements.len() {
+            if !frame.child_tags.is_empty() {
+                dom.elements[idx].attrs.push(HeaderEntry {
+                    name: "_pharos_child_tags"
+                    value: join_csv(frame.child_tags)
+                })
+            }
+            if !frame.child_roles.is_empty() {
+                dom.elements[idx].attrs.push(HeaderEntry {
+                    name: "_pharos_child_roles"
+                    value: join_csv(frame.child_roles)
+                })
+            }
+        }
+    }
+    if frame.tag == "table" && !frame.table_td_elem_idxs.is_empty() {
+        let ids_csv = join_csv(frame.table_cell_ids)
+        let j: u64 = 0
+        while j < frame.table_td_elem_idxs.len() {
+            let td_idx = frame.table_td_elem_idxs[j]
+            if td_idx < dom.elements.len() {
+                dom.elements[td_idx].attrs.push(HeaderEntry {
+                    name: "_pharos_table_cell_ids"
+                    value: ids_csv.clone()
+                })
+            }
+            j += 1
+        }
+    }
+}
+
+priv fn find_close_raw_tag(html: str, from: u64, tag_lower: str) -> u64 {
+    let n = html.len()
+    let needle_len = tag_lower.len()
+    let i = from
+    while i + 2 + needle_len <= n {
+        if html.byte(i) == 60 && html.byte(i + 1) == 47 {
+            let matched = true
+            let k: u64 = 0
+            while k < needle_len {
+                if std.text.ascii_lower(html.byte(i + 2 + k)) != tag_lower.byte(k) {
+                    matched = false
+                    break
+                }
+                k += 1
+            }
+            if matched {
+                let after = i + 2 + needle_len
+                if after >= n {
+                    return i
+                }
+                let ab = html.byte(after)
+                if ab == 62 || is_ascii_ws(ab) || ab == 47 {
+                    return i
+                }
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn parse_tag_attrs(html: str, start: u64) -> (Vec<HeaderEntry>, bool, u64) {
+    let n = html.len()
+    let attrs: Vec<HeaderEntry> = []
+    let self_closing = false
+    let i = start
+    while i < n {
+        while i < n && is_ascii_ws(html.byte(i)) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let b = html.byte(i)
+        if b == 62 {
+            i += 1
+            break
+        }
+        if b == 47 {
+            if i + 1 < n && html.byte(i + 1) == 62 {
+                self_closing = true
+                i += 2
+                break
+            }
+            i += 1
+            continue
+        }
+        let name_start = i
+        while i < n && is_attr_name_byte(html.byte(i)) {
+            i += 1
+        }
+        if i == name_start {
+            i += 1
+            continue
+        }
+        let attr_name = ascii_lower(slice_str(html, name_start, i))
+        while i < n && is_ascii_ws(html.byte(i)) {
+            i += 1
+        }
+        let attr_val = ""
+        if i < n && html.byte(i) == 61 {
+            i += 1
+            while i < n && is_ascii_ws(html.byte(i)) {
+                i += 1
+            }
+            if i < n {
+                let qb = html.byte(i)
+                if qb == 34 || qb == 39 {
+                    i += 1
+                    let vstart = i
+                    while i < n && html.byte(i) != qb {
+                        i += 1
+                    }
+                    attr_val = decode_html_entities(slice_str(html, vstart, i))
+                    if i < n && html.byte(i) == qb {
+                        i += 1
+                    }
+                } else {
+                    let vstart = i
+                    while i < n && !is_ascii_ws(html.byte(i)) && html.byte(i) != 62 {
+                        i += 1
+                    }
+                    attr_val = decode_html_entities(slice_str(html, vstart, i))
+                }
+            }
+        }
+        attrs.push(HeaderEntry { name: attr_name, value: attr_val })
+    }
+    (attrs, self_closing, i)
+}
+
+priv fn append_text_with_space(mut dst: str, addition: str) {
+    let clean = collapse_ws(addition)
+    if clean.is_empty() {
+        return
+    }
+    if !dst.is_empty() {
+        dst.push(" ")
+    }
+    dst.push(clean)
+}
+
+pub fn scan_html(html: str, page_url: str) -> DomSummary {
+    let _ = page_url
+    let dom = empty_dom()
+    let n = html.len()
+    if n == 0 {
+        return dom
+    }
+
+    let stack: Vec<OpenFrame> = []
+    let seen_ids: Set<str> = Set.new()
+    let dup_id_set: Set<str> = Set.new()
+    let label_for_ids: Set<str> = Set.new()
+    let text_styled_count: u64 = 0
+    let text_small_count: u64 = 0
+
+    let i: u64 = 0
+    while i < n {
+        let b = html.byte(i)
+        if b == 60 {
+            // Comment <!-- ... -->
+            if i + 3 < n && html.byte(i + 1) == 33 && html.byte(i + 2) == 45 && html.byte(i + 3) == 45 {
+                let end_opt: Option<u64> = try {
+                    .Some(html.find_from("-->", i + 4)?)
+                } catch {
+                    NotFound => .None
+                }
+                if end_opt is .Some(end_c) {
+                    i = end_c + 3
+                } else {
+                    i = n
+                }
+                continue
+            }
+            // Doctype or processing instruction / CDATA: <! ... > or <? ... >
+            if i + 1 < n && (html.byte(i + 1) == 33 || html.byte(i + 1) == 63) {
+                let gt_opt: Option<u64> = try {
+                    .Some(html.find_from(">", i + 2)?)
+                } catch {
+                    NotFound => .None
+                }
+                let end_pos = if gt_opt is .Some(g) { g + 1 } else { n }
+                let decl = ascii_lower(slice_str(html, i, end_pos))
+                if decl.starts_with("<!doctype") {
+                    dom.has_doctype = true
+                }
+                i = end_pos
+                continue
+            }
+            // Closing tag </tag>
+            if i + 1 < n && html.byte(i + 1) == 47 {
+                let tstart = i + 2
+                while tstart < n && is_ascii_ws(html.byte(tstart)) {
+                    tstart += 1
+                }
+                let tend = tstart
+                while tend < n && is_tag_name_byte(html.byte(tend)) {
+                    tend += 1
+                }
+                let close_tag = ascii_lower(slice_str(html, tstart, tend))
+                let gt_opt: Option<u64> = try {
+                    .Some(html.find_from(">", tend)?)
+                } catch {
+                    NotFound => .None
+                }
+                i = if gt_opt is .Some(g) { g + 1 } else { n }
+
+                // Pop matching frame if present on stack
+                let found_idx: Option<u64> = .None
+                let s_idx = stack.len()
+                while s_idx > 0 {
+                    s_idx -= 1
+                    if stack[s_idx].tag == close_tag {
+                        found_idx = .Some(s_idx)
+                        break
+                    }
+                }
+                if found_idx is .Some(target_idx) {
+                    while stack.len() > target_idx {
+                        let popped = try {
+                            stack.pop()?
+                        } catch {
+                            NotFound => break
+                        }
+                        finalize_frame(popped, mut dom)
+                    }
+                }
+                continue
+            }
+            // Opening tag <tag ...>
+            if i + 1 < n && is_ascii_alpha(html.byte(i + 1)) {
+                let tstart = i + 1
+                let tend = tstart
+                while tend < n && is_tag_name_byte(html.byte(tend)) {
+                    tend += 1
+                }
+                let tag = ascii_lower(slice_str(html, tstart, tend))
+                let (attrs, self_closing, next_i) = parse_tag_attrs(html, tend)
+                i = next_i
+
+                dom.total_nodes += 1
+                let depth = stack.len() + 1
+                if depth > dom.max_depth {
+                    dom.max_depth = depth
+                }
+
+                let explicit_role = ascii_lower((find_attr(attrs, "role") ?? "").trim())
+                let parent_tag = ""
+                let parent_role = ""
+                let ancestor_aria_hidden = false
+                let in_label = tag == "label"
+                let in_svg = tag == "svg"
+                let inherited_svg_idx: Option<u64> = .None
+
+                if stack.len() > 0 {
+                    let top_idx = stack.len() - 1
+                    parent_tag = stack[top_idx].tag.clone()
+                    parent_role = stack[top_idx].role.clone()
+                    ancestor_aria_hidden = stack[top_idx].aria_hidden
+                    if stack[top_idx].in_label {
+                        in_label = true
+                    }
+                    if stack[top_idx].in_svg {
+                        in_svg = true
+                        inherited_svg_idx = stack[top_idx].svg_elem_idx
+                    }
+                    stack[top_idx].child_count += 1
+                    if stack[top_idx].child_count > dom.max_children {
+                        dom.max_children = stack[top_idx].child_count
+                    }
+                    stack[top_idx].child_tags.push(tag.clone())
+                    if !explicit_role.is_empty() {
+                        stack[top_idx].child_roles.push(explicit_role.clone())
+                    } else {
+                        stack[top_idx].child_roles.push("")
+                    }
+                }
+
+                // Duplicate ID tracking
+                let elem_id = (find_attr(attrs, "id") ?? "").trim()
+                if !elem_id.is_empty() {
+                    if seen_ids.contains(elem_id) {
+                        if !dup_id_set.contains(elem_id) {
+                            dup_id_set.insert(elem_id.clone())
+                            dom.duplicate_ids.push(elem_id.clone())
+                        }
+                    } else {
+                        seen_ids.insert(elem_id.clone())
+                    }
+                }
+
+                let aria_hidden_attr = ascii_lower((find_attr(attrs, "aria-hidden") ?? "").trim())
+                let is_aria_hidden = aria_hidden_attr == "true"
+                let effective_aria_hidden = ancestor_aria_hidden || is_aria_hidden
+
+                // Handle specific semantic tags
+                if tag == "html" {
+                    if find_attr(attrs, "lang") is .Some(l) {
+                        dom.html_lang = l.trim()
+                    }
+                    if find_attr(attrs, "xml:lang") is .Some(xl) {
+                        dom.html_xml_lang = xl.trim()
+                    }
+                } else if tag == "body" {
+                    if is_aria_hidden {
+                        dom.body_aria_hidden = true
+                    }
+                } else if tag == "main" {
+                    dom.has_main_landmark = true
+                } else if tag == "label" {
+                    if find_attr(attrs, "for") is .Some(f) {
+                        let ft = f.trim()
+                        if !ft.is_empty() {
+                            label_for_ids.insert(ft)
+                        }
+                    }
+                } else if tag == "meta" {
+                    if find_attr(attrs, "charset") is .Some(cs) {
+                        let cst = cs.trim()
+                        if !cst.is_empty() {
+                            dom.charset = cst
+                        }
+                    }
+                    let http_equiv = ascii_lower((find_attr(attrs, "http-equiv") ?? "").trim())
+                    let meta_name = ascii_lower((find_attr(attrs, "name") ?? "").trim())
+                    let meta_prop = ascii_lower((find_attr(attrs, "property") ?? "").trim())
+                    let content = (find_attr(attrs, "content") ?? "").trim()
+
+                    if http_equiv == "refresh" {
+                        dom.has_meta_refresh = true
+                    } else if http_equiv == "content-type" && dom.charset.is_empty() {
+                        let extracted = extract_charset_from_content_type(content)
+                        if !extracted.is_empty() {
+                            dom.charset = extracted
+                        }
+                    }
+                    if meta_name == "description" && dom.meta_description.is_empty() {
+                        dom.meta_description = content.clone()
+                    } else if meta_name == "robots" || meta_name == "googlebot" {
+                        if dom.meta_robots.is_empty() {
+                            dom.meta_robots = content.clone()
+                        } else if !content.is_empty() {
+                            dom.meta_robots.push(", ")
+                            dom.meta_robots.push(content)
+                        }
+                    } else if meta_name == "viewport" {
+                        dom.meta_viewport = content.clone()
+                    }
+                    if meta_prop.starts_with("og:") {
+                        dom.og_tags.push(HeaderEntry { name: meta_prop, value: content.clone() })
+                    } else if meta_name.starts_with("og:") {
+                        dom.og_tags.push(HeaderEntry { name: meta_name, value: content.clone() })
+                    }
+                } else if tag == "link" {
+                    let rel_raw = ascii_lower((find_attr(attrs, "rel") ?? "").trim())
+                    let href = (find_attr(attrs, "href") ?? "").trim()
+                    let rels = rel_raw.split(" ")
+                    let has_canonical = false
+                    let has_alternate = false
+                    let has_preconnect = false
+                    let r_i: u64 = 0
+                    while r_i < rels.len() {
+                        let rt = rels[r_i].trim()
+                        if rt == "canonical" { has_canonical = true }
+                        if rt == "alternate" { has_alternate = true }
+                        if rt == "preconnect" { has_preconnect = true }
+                        r_i += 1
+                    }
+                    if has_canonical && dom.canonical_url.is_empty() {
+                        dom.canonical_url = href.clone()
+                    }
+                    if has_alternate {
+                        if find_attr(attrs, "hreflang") is .Some(hl) {
+                            dom.hreflang_entries.push(HeaderEntry {
+                                name: hl.trim()
+                                value: href.clone()
+                            })
+                        }
+                    }
+                    if has_preconnect && !href.is_empty() {
+                        dom.preconnect_origins.push(href.clone())
+                    }
+                } else if tag == "img" {
+                    let src = (find_attr(attrs, "src") ?? "").trim()
+                    let alt_opt = find_attr(attrs, "alt")
+                    let has_alt = alt_opt.is_some()
+                    let alt = alt_opt ?? ""
+                    let w_opt = find_attr(attrs, "width")
+                    let h_opt = find_attr(attrs, "height")
+                    let w_val = if w_opt is .Some(ws) { parse_u64_prefix(ws) ?? 0 } else { 0 }
+                    let h_val = if h_opt is .Some(hs) { parse_u64_prefix(hs) ?? 0 } else { 0 }
+                    let loading = ascii_lower((find_attr(attrs, "loading") ?? "").trim())
+                    let fp = ascii_lower((find_attr(attrs, "fetchpriority") ?? "").trim())
+                    let fmt = infer_image_format(src)
+                    dom.images.push(ImageInfo {
+                        src: src
+                        alt: alt.clone()
+                        has_alt: has_alt
+                        has_width: w_opt.is_some() && w_val > 0
+                        has_height: h_opt.is_some() && h_val > 0
+                        width_attr: w_val
+                        height_attr: h_val
+                        natural_width: 0
+                        natural_height: 0
+                        displayed_width: w_val
+                        displayed_height: h_val
+                        loading: loading
+                        fetch_priority: fp
+                        is_offscreen: false
+                        format: fmt
+                        transfer_bytes: 0
+                    })
+                    // Contribute img alt text to enclosing link or button accessible name
+                    if !alt.trim().is_empty() {
+                        let si = stack.len()
+                        while si > 0 {
+                            si -= 1
+                            if stack[si].link_idx is .Some(lidx) {
+                                append_text_with_space(mut dom.links[lidx].text, alt)
+                            }
+                            if stack[si].elem_idx is .Some(eidx) {
+                                if stack[si].tag == "button" || stack[si].tag == "a" {
+                                    if dom.elements[eidx].name.is_empty() {
+                                        dom.elements[eidx].name = alt.trim()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if explicit_role == "main" {
+                    dom.has_main_landmark = true
+                }
+
+                // Links <a>
+                let new_link_idx: Option<u64> = .None
+                if tag == "a" {
+                    let href_opt = find_attr(attrs, "href")
+                    let href = (href_opt ?? "").trim()
+                    let aria_label = (find_attr(attrs, "aria-label") ?? "").trim()
+                    let aria_lby = (find_attr(attrs, "aria-labelledby") ?? "").trim()
+                    let title_attr = (find_attr(attrs, "title") ?? "").trim()
+                    let eff_label = if !aria_label.is_empty() {
+                        aria_label
+                    } else if !aria_lby.is_empty() {
+                        aria_lby
+                    } else {
+                        title_attr
+                    }
+                    let rel = (find_attr(attrs, "rel") ?? "").trim()
+                    let target = (find_attr(attrs, "target") ?? "").trim()
+                    let crawlable = is_crawlable_href(href, href_opt.is_some())
+                    if href.starts_with("#") && href.len() > 1 {
+                        dom.has_skip_link = true
+                    }
+                    let idx = dom.links.len()
+                    dom.links.push(LinkInfo {
+                        href: href
+                        text: ""
+                        aria_label: eff_label
+                        rel: rel
+                        is_crawlable: crawlable
+                        target: target
+                    })
+                    new_link_idx = .Some(idx)
+                }
+
+                // Headings <h1>..<h6>
+                let new_heading_idx: Option<u64> = .None
+                if tag.len() == 2 && tag.byte(0) == 104 && tag.byte(1) >= 49 && tag.byte(1) <= 54 {
+                    let level = (tag.byte(1) - 48).to_u64()
+                    let hidx = dom.headings.len()
+                    dom.headings.push(HeadingInfo { level: level, text: "" })
+                    new_heading_idx = .Some(hidx)
+                }
+
+                // Form controls
+                if tag == "input" || tag == "select" || tag == "textarea" || tag == "button" {
+                    let input_type = if tag == "input" {
+                        let it = ascii_lower((find_attr(attrs, "type") ?? "text").trim())
+                        if it.is_empty() { "text" } else { it }
+                    } else {
+                        tag.clone()
+                    }
+                    let fc_name = (find_attr(attrs, "name") ?? "").trim()
+                    let fc_aria = (find_attr(attrs, "aria-label") ?? "").trim()
+                    let fc_lby = (find_attr(attrs, "aria-labelledby") ?? "").trim()
+                    let fc_title = (find_attr(attrs, "title") ?? "").trim()
+                    let eff_aria = if !fc_aria.is_empty() {
+                        fc_aria
+                    } else if !fc_lby.is_empty() {
+                        fc_lby
+                    } else {
+                        fc_title
+                    }
+                    let fc_alt = (find_attr(attrs, "alt") ?? "").trim()
+                    let onpaste = ascii_lower((find_attr(attrs, "onpaste") ?? "").trim())
+                    let prevents_paste = onpaste.contains("return false") || onpaste.contains("preventdefault")
+                    dom.form_controls.push(FormControlInfo {
+                        tag: tag.clone()
+                        input_type: input_type
+                        id: elem_id.clone()
+                        name: fc_name
+                        has_label: in_label
+                        aria_label: eff_aria
+                        alt: fc_alt
+                        prevents_paste: prevents_paste
+                    })
+                }
+
+                // Parse inline styles for contrast, font-size, tap targets
+                let style_str = find_attr(attrs, "style") ?? ""
+                let style_info = parse_inline_style(style_str)
+                if style_info.has_font_size {
+                    text_styled_count += 1
+                    if style_info.font_size_px < 12.0 {
+                        text_small_count += 1
+                    }
+                }
+                if is_interactive_tag(tag) && style_info.width_px > 0.0 && style_info.height_px > 0.0 {
+                    if style_info.width_px < 48.0 || style_info.height_px < 48.0 {
+                        dom.small_tap_targets += 1
+                    }
+                }
+
+                // Track ElementCheckInfo for A11y rules
+                let new_elem_idx: Option<u64> = .None
+                if is_tracked_element(tag, attrs, style_info) {
+                    let tabindex_opt = find_attr(attrs, "tabindex")
+                    let has_ti = tabindex_opt.is_some()
+                    let ti_val: i64 = if tabindex_opt is .Some(ts) {
+                        parse_i64_trimmed(ts) ?? 0
+                    } else {
+                        0
+                    }
+                    let is_focusable = if has_ti {
+                        ti_val >= 0
+                    } else if tag == "a" {
+                        has_attr(attrs, "href")
+                    } else if tag == "button" || tag == "select" || tag == "textarea" {
+                        !has_attr(attrs, "disabled")
+                    } else if tag == "input" {
+                        let it = ascii_lower((find_attr(attrs, "type") ?? "text").trim())
+                        it != "hidden" && !has_attr(attrs, "disabled")
+                    } else {
+                        false
+                    }
+                    let acc_name = (find_attr(attrs, "aria-label") ?? "").trim()
+                    if acc_name.is_empty() {
+                        acc_name = (find_attr(attrs, "aria-labelledby") ?? "").trim()
+                    }
+                    if acc_name.is_empty() {
+                        acc_name = (find_attr(attrs, "title") ?? "").trim()
+                    }
+                    if acc_name.is_empty() && (tag == "input" || tag == "img") {
+                        acc_name = (find_attr(attrs, "alt") ?? "").trim()
+                    }
+                    if acc_name.is_empty() && tag == "input" {
+                        let it = ascii_lower((find_attr(attrs, "type") ?? "").trim())
+                        if it == "submit" || it == "reset" || it == "button" {
+                            acc_name = (find_attr(attrs, "value") ?? "").trim()
+                            if acc_name.is_empty() && (it == "submit" || it == "reset") {
+                                acc_name = it
+                            }
+                        }
+                    }
+
+                    let kept_attrs: Vec<HeaderEntry> = []
+                    let ai: u64 = 0
+                    while ai < attrs.len() {
+                        let an = attrs[ai].name
+                        if an.starts_with("aria-") || an == "role" || an == "headers" || an == "scope" ||
+                           an == "title" || an == "alt" || an == "type" || an == "href" || an == "for" {
+                            kept_attrs.push(HeaderEntry {
+                                name: an.clone()
+                                value: attrs[ai].value.clone()
+                            })
+                        }
+                        ai += 1
+                    }
+                    if !parent_tag.is_empty() {
+                        kept_attrs.push(HeaderEntry { name: "_pharos_parent_tag", value: parent_tag.clone() })
+                    }
+                    if !parent_role.is_empty() {
+                        kept_attrs.push(HeaderEntry { name: "_pharos_parent_role", value: parent_role.clone() })
+                    }
+                    if ancestor_aria_hidden {
+                        kept_attrs.push(HeaderEntry { name: "_pharos_ancestor_aria_hidden", value: "true" })
+                    }
+                    if tag == "dt" || tag == "dd" {
+                        let in_valid_dl = parent_tag == "dl" ||
+                            (parent_tag == "div" && stack.len() >= 2 && stack[stack.len() - 2].tag == "dl")
+                        if in_valid_dl {
+                            kept_attrs.push(HeaderEntry { name: "_pharos_valid_dl_parent", value: "true" })
+                        }
+                    }
+
+                    let eidx = dom.elements.len()
+                    dom.elements.push(ElementCheckInfo {
+                        tag: tag.clone()
+                        id: elem_id.clone()
+                        role: explicit_role.clone()
+                        name: acc_name
+                        aria_hidden: is_aria_hidden
+                        focusable: is_focusable
+                        tabindex: ti_val
+                        has_tabindex: has_ti
+                        fg_rgb: style_info.fg_rgb
+                        bg_rgb: style_info.bg_rgb
+                        has_colors: style_info.has_fg && style_info.has_bg
+                        font_size_px: style_info.font_size_px
+                        is_bold: style_info.is_bold
+                        width_px: style_info.width_px
+                        height_px: style_info.height_px
+                        attrs: kept_attrs
+                    })
+                    new_elem_idx = .Some(eidx)
+
+                    // Register table cell IDs and td[headers] in nearest ancestor <table>
+                    if tag == "th" || tag == "td" {
+                        let si = stack.len()
+                        while si > 0 {
+                            si -= 1
+                            if stack[si].tag == "table" {
+                                if !elem_id.is_empty() {
+                                    stack[si].table_cell_ids.push(elem_id.clone())
+                                }
+                                if tag == "td" && has_attr(attrs, "headers") {
+                                    stack[si].table_td_elem_idxs.push(eidx)
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+
+                // Raw text elements: <script> and <style>
+                if !self_closing && (tag == "script" || tag == "style") {
+                    let close_start = find_close_raw_tag(html, i, tag)
+                    let raw_body = slice_str(html, i, close_start)
+                    if tag == "script" {
+                        let stype = ascii_lower((find_attr(attrs, "type") ?? "").trim())
+                        if stype == "application/ld+json" {
+                            dom.json_ld_blocks.push(raw_body.trim())
+                        } else if !has_attr(attrs, "src") {
+                            dom.unminified_inline_js_bytes += estimate_unminified_bytes(raw_body)
+                        }
+                    } else if tag == "style" {
+                        dom.font_face_without_display += count_font_face_without_display(raw_body)
+                        dom.unminified_inline_css_bytes += estimate_unminified_bytes(raw_body)
+                    }
+                    // Advance past closing </script> or </style>
+                    if close_start < n {
+                        let gt_opt: Option<u64> = try {
+                            .Some(html.find_from(">", close_start + 2)?)
+                        } catch {
+                            NotFound => .None
+                        }
+                        i = if gt_opt is .Some(g) { g + 1 } else { n }
+                    } else {
+                        i = n
+                    }
+                    continue
+                }
+
+                // Push non-void, non-self-closing element onto stack
+                if !self_closing && !is_void_element(tag) {
+                    let frame_svg_idx = if tag == "svg" { new_elem_idx } else { inherited_svg_idx }
+                    stack.push(OpenFrame {
+                        tag: tag.clone()
+                        role: explicit_role
+                        child_count: 0
+                        child_tags: []
+                        child_roles: []
+                        aria_hidden: effective_aria_hidden
+                        elem_idx: new_elem_idx
+                        link_idx: new_link_idx
+                        heading_idx: new_heading_idx
+                        in_label: in_label
+                        in_title: tag == "title"
+                        in_svg: in_svg
+                        svg_elem_idx: frame_svg_idx
+                        table_cell_ids: []
+                        table_td_elem_idxs: []
+                    })
+                }
+                continue
+            }
+            // Stray '<'
+            i += 1
+        } else {
+            // Text node up to next '<'
+            let tstart = i
+            while i < n && html.byte(i) != 60 {
+                i += 1
+            }
+            if stack.len() > 0 {
+                let raw_txt = decode_html_entities(slice_str(html, tstart, i))
+                let clean = collapse_ws(raw_txt)
+                if !clean.is_empty() {
+                    let top_idx = stack.len() - 1
+                    if stack[top_idx].in_title {
+                        if stack[top_idx].in_svg {
+                            if stack[top_idx].svg_elem_idx is .Some(svg_i) {
+                                if svg_i < dom.elements.len() && dom.elements[svg_i].name.is_empty() {
+                                    dom.elements[svg_i].name = clean.clone()
+                                }
+                            }
+                        } else if dom.title.is_empty() {
+                            dom.title = clean.clone()
+                        } else {
+                            append_text_with_space(mut dom.title, clean)
+                        }
+                    }
+                    // Propagate text into enclosing link, heading, button, object, or tracked aria element
+                    let si = stack.len()
+                    while si > 0 {
+                        si -= 1
+                        if stack[si].link_idx is .Some(lidx) {
+                            append_text_with_space(mut dom.links[lidx].text, clean)
+                        }
+                        if stack[si].heading_idx is .Some(hidx) {
+                            append_text_with_space(mut dom.headings[hidx].text, clean)
+                        }
+                        if stack[si].elem_idx is .Some(eidx) {
+                            let st = stack[si].tag
+                            if st == "button" || st == "object" || st == "a" || !stack[si].role.is_empty() {
+                                if dom.elements[eidx].name.is_empty() {
+                                    dom.elements[eidx].name = clean.clone()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Drain any unclosed elements cleanly
+    while stack.len() > 0 {
+        let popped = try {
+            stack.pop()?
+        } catch {
+            NotFound => break
+        }
+        finalize_frame(popped, mut dom)
+    }
+
+    // Post-pass: resolve <label for="id"> associations
+    let fi: u64 = 0
+    while fi < dom.form_controls.len() {
+        let fid = dom.form_controls[fi].id
+        if !fid.is_empty() && label_for_ids.contains(fid) {
+            dom.form_controls[fi].has_label = true
+        }
+        fi += 1
+    }
+
+    if text_styled_count > 0 {
+        dom.small_text_pct = (text_small_count.to_f64() * 100.0) / text_styled_count.to_f64()
+    }
+
+    dom
+}
+
+// --- Library & Mixed Content Detection for enrich_snapshot_from_html ---
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if val.is_empty() {
+        return
+    }
+    if !xs.contains(val) {
+        xs.push(val.clone())
+    }
+}
+
+priv fn parse_semver_from_str(s: str, prefix: str) -> Option<(u64, u64, u64)> {
+    let low = ascii_lower(s)
+    let pos_opt: Option<u64> = try {
+        .Some(low.find(prefix)?)
+    } catch {
+        NotFound => .None
+    }
+    let .Some(p) = pos_opt else { return .None }
+    let rest = slice_str(low, p + prefix.len(), low.len())
+    // Skip leading '-', '@', '/', 'v'
+    let k: u64 = 0
+    while k < rest.len() {
+        let b = rest.byte(k)
+        if b == 45 || b == 64 || b == 47 || b == 118 || b == 46 {
+            k += 1
+        } else {
+            break
+        }
+    }
+    if k >= rest.len() || !is_ascii_digit(rest.byte(k)) {
+        return .None
+    }
+    let ver_rest = slice_str(rest, k, rest.len())
+    let parts = ver_rest.split(".")
+    if parts.len() < 2 {
+        return .None
+    }
+    let .Some(maj) = parse_u64_prefix(parts[0]) else { return .None }
+    let .Some(min) = parse_u64_prefix(parts[1]) else { return .None }
+    let pat: u64 = if parts.len() >= 3 { parse_u64_prefix(parts[2]) ?? 0 } else { 0 }
+    .Some((maj, min, pat))
+}
+
+priv fn version_lt(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 < b.0 }
+    if a.1 != b.1 { return a.1 < b.1 }
+    a.2 < b.2
+}
+
+priv fn fmt_ver(name: str, v: (u64, u64, u64)) -> str {
+    "$name@${v.0}.${v.1}.${v.2}"
+}
+
+priv fn detect_libs_in_text(text: str, mut libs: Vec<str>, mut vuln: Vec<str>) {
+    let low = ascii_lower(text)
+    if low.contains("jquery-ui") {
+        if parse_semver_from_str(low, "jquery-ui") is .Some(v) {
+            let label = fmt_ver("jQuery UI", v)
+            push_unique_str(mut libs, label)
+            if version_lt(v, (1, 13, 0)) {
+                push_unique_str(mut vuln, "$label (CVE: XSS < 1.13.0)")
+            }
+        } else {
+            push_unique_str(mut libs, "jQuery UI")
+        }
+    }
+    if low.contains("jquery") && !low.contains("jquery-ui") {
+        if parse_semver_from_str(low, "jquery") is .Some(v) {
+            let label = fmt_ver("jQuery", v)
+            push_unique_str(mut libs, label)
+            if version_lt(v, (3, 5, 0)) {
+                push_unique_str(mut vuln, "$label (CVE: XSS < 3.5.0)")
+            }
+        } else {
+            push_unique_str(mut libs, "jQuery")
+        }
+    }
+    if low.contains("lodash") {
+        if parse_semver_from_str(low, "lodash") is .Some(v) {
+            let label = fmt_ver("Lodash", v)
+            push_unique_str(mut libs, label)
+            if version_lt(v, (4, 17, 21)) {
+                push_unique_str(mut vuln, "$label (CVE: Prototype Pollution < 4.17.21)")
+            }
+        } else {
+            push_unique_str(mut libs, "Lodash")
+        }
+    }
+    if low.contains("angular") {
+        if parse_semver_from_str(low, "angular") is .Some(v) {
+            let label = fmt_ver("Angular", v)
+            push_unique_str(mut libs, label)
+            if v.0 == 1 {
+                push_unique_str(mut vuln, "$label (EOL AngularJS 1.x)")
+            }
+        } else if low.contains("ng-version") || low.contains("angular.min.js") || low.contains("angular.js") {
+            push_unique_str(mut libs, "Angular")
+        }
+    }
+    if low.contains("moment.min.js") || low.contains("moment.js") || low.contains("moment@") || low.contains("moment-") {
+        if parse_semver_from_str(low, "moment") is .Some(v) {
+            let label = fmt_ver("Moment.js", v)
+            push_unique_str(mut libs, label)
+            if version_lt(v, (2, 29, 4)) {
+                push_unique_str(mut vuln, "$label (CVE: ReDoS/Path Traversal < 2.29.4)")
+            }
+        } else {
+            push_unique_str(mut libs, "Moment.js")
+        }
+    }
+    if low.contains("handlebars") {
+        if parse_semver_from_str(low, "handlebars") is .Some(v) {
+            let label = fmt_ver("Handlebars", v)
+            push_unique_str(mut libs, label)
+            if version_lt(v, (4, 7, 7)) {
+                push_unique_str(mut vuln, "$label (CVE: Prototype Pollution < 4.7.7)")
+            }
+        } else {
+            push_unique_str(mut libs, "Handlebars")
+        }
+    }
+    if low.contains("bootstrap") {
+        if parse_semver_from_str(low, "bootstrap") is .Some(v) {
+            let label = fmt_ver("Bootstrap", v)
+            push_unique_str(mut libs, label)
+            if version_lt(v, (3, 4, 1)) || (v.0 == 4 && version_lt(v, (4, 3, 1))) {
+                push_unique_str(mut vuln, "$label (CVE: XSS)")
+            }
+        } else {
+            push_unique_str(mut libs, "Bootstrap")
+        }
+    }
+    if low.contains("react-dom") || low.contains("react.production") || low.contains("react.development") || low.contains("__react") {
+        push_unique_str(mut libs, "React")
+    }
+    if low.contains("/_next/static/") || low.contains("__next_data__") {
+        push_unique_str(mut libs, "Next.js")
+    }
+    if low.contains("/_nuxt/") || low.contains("__nuxt__") {
+        push_unique_str(mut libs, "Nuxt")
+    }
+    if low.contains("vue.global") || low.contains("vue.runtime") || low.contains("vue.min.js") || low.contains("vue@") {
+        push_unique_str(mut libs, "Vue.js")
+    }
+    if low.contains("htmx.min.js") || low.contains("htmx.org") {
+        push_unique_str(mut libs, "HTMX")
+    }
+    if low.contains("alpinejs") || low.contains("alpine.min.js") {
+        push_unique_str(mut libs, "Alpine.js")
+    }
+    if low.contains("svelte") {
+        push_unique_str(mut libs, "Svelte")
+    }
+}
+
+priv fn scan_html_resources(html: str, is_https: bool, mut libs: Vec<str>, mut vuln: Vec<str>, mut mixed: Vec<str>) {
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        if html.byte(i) == 60 {
+            if i + 3 < n && html.byte(i + 1) == 33 && html.byte(i + 2) == 45 && html.byte(i + 3) == 45 {
+                let end_opt: Option<u64> = try {
+                    .Some(html.find_from("-->", i + 4)?)
+                } catch {
+                    NotFound => .None
+                }
+                i = if end_opt is .Some(e) { e + 3 } else { n }
+                continue
+            }
+            if i + 1 < n && is_ascii_alpha(html.byte(i + 1)) {
+                let tstart = i + 1
+                let tend = tstart
+                while tend < n && is_tag_name_byte(html.byte(tend)) {
+                    tend += 1
+                }
+                let tag = ascii_lower(slice_str(html, tstart, tend))
+                let (attrs, self_closing, next_i) = parse_tag_attrs(html, tend)
+                i = next_i
+
+                let src = (find_attr(attrs, "src") ?? "").trim()
+                let href = (find_attr(attrs, "href") ?? "").trim()
+                let data_attr = (find_attr(attrs, "data") ?? "").trim()
+
+                if tag == "script" {
+                    if !src.is_empty() {
+                        detect_libs_in_text(src, mut libs, mut vuln)
+                        if is_https && ascii_lower(src).starts_with("http://") {
+                            push_unique_str(mut mixed, src)
+                        }
+                    }
+                    if !self_closing {
+                        let close_start = find_close_raw_tag(html, i, "script")
+                        let body = slice_str(html, i, close_start)
+                        if body.contains("__NEXT_DATA__") || body.contains("__NUXT__") {
+                            detect_libs_in_text(body, mut libs, mut vuln)
+                        }
+                        if close_start < n {
+                            let gt_opt: Option<u64> = try {
+                                .Some(html.find_from(">", close_start + 2)?)
+                            } catch {
+                                NotFound => .None
+                            }
+                            i = if gt_opt is .Some(g) { g + 1 } else { n }
+                        } else {
+                            i = n
+                        }
+                    }
+                } else if tag == "link" {
+                    let rel = ascii_lower((find_attr(attrs, "rel") ?? "").trim())
+                    if is_https && (rel.contains("stylesheet") || rel.contains("preload") || rel.contains("modulepreload")) {
+                        if ascii_lower(href).starts_with("http://") {
+                            push_unique_str(mut mixed, href)
+                        }
+                    }
+                    if !href.is_empty() && href.contains("bootstrap") {
+                        detect_libs_in_text(href, mut libs, mut vuln)
+                    }
+                } else if tag == "img" || tag == "iframe" || tag == "audio" || tag == "video" || tag == "source" || tag == "embed" {
+                    if is_https && ascii_lower(src).starts_with("http://") {
+                        push_unique_str(mut mixed, src)
+                    }
+                } else if tag == "object" {
+                    if is_https && ascii_lower(data_attr).starts_with("http://") {
+                        push_unique_str(mut mixed, data_attr)
+                    }
+                } else if has_attr(attrs, "ng-version") {
+                    push_unique_str(mut libs, "Angular")
+                }
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn enrich_snapshot_from_html(snap: PageSnapshot) -> PageSnapshot {
+    let out = snap.clone()
+    if !out.html.is_empty() {
+        let base_url = if !out.final_url.is_empty() { out.final_url } else { out.url }
+        let scanned = scan_html(out.html, base_url)
+        if out.dom.total_nodes == 0 {
+            out.dom = scanned
+        } else {
+            // Merge structural HTML fields into live CDP DomSummary without clobbering live measurements
+            if !out.dom.has_doctype && scanned.has_doctype { out.dom.has_doctype = true }
+            if out.dom.charset.is_empty() { out.dom.charset = scanned.charset }
+            if out.dom.html_lang.is_empty() { out.dom.html_lang = scanned.html_lang }
+            if out.dom.html_xml_lang.is_empty() { out.dom.html_xml_lang = scanned.html_xml_lang }
+            if out.dom.title.is_empty() { out.dom.title = scanned.title }
+            if out.dom.meta_description.is_empty() { out.dom.meta_description = scanned.meta_description }
+            if out.dom.meta_robots.is_empty() { out.dom.meta_robots = scanned.meta_robots }
+            if out.dom.meta_viewport.is_empty() { out.dom.meta_viewport = scanned.meta_viewport }
+            if !out.dom.has_meta_refresh && scanned.has_meta_refresh { out.dom.has_meta_refresh = true }
+            if out.dom.canonical_url.is_empty() { out.dom.canonical_url = scanned.canonical_url }
+            if out.dom.hreflang_entries.is_empty() { out.dom.hreflang_entries = scanned.hreflang_entries }
+            if out.dom.og_tags.is_empty() { out.dom.og_tags = scanned.og_tags }
+            if out.dom.json_ld_blocks.is_empty() { out.dom.json_ld_blocks = scanned.json_ld_blocks }
+            if !out.dom.has_main_landmark && scanned.has_main_landmark { out.dom.has_main_landmark = true }
+            if !out.dom.has_skip_link && scanned.has_skip_link { out.dom.has_skip_link = true }
+            if !out.dom.body_aria_hidden && scanned.body_aria_hidden { out.dom.body_aria_hidden = true }
+            if out.dom.duplicate_ids.is_empty() { out.dom.duplicate_ids = scanned.duplicate_ids }
+            if out.dom.headings.is_empty() { out.dom.headings = scanned.headings }
+            if out.dom.links.is_empty() { out.dom.links = scanned.links }
+            if out.dom.images.is_empty() { out.dom.images = scanned.images }
+            if out.dom.form_controls.is_empty() { out.dom.form_controls = scanned.form_controls }
+            if out.dom.elements.is_empty() { out.dom.elements = scanned.elements }
+            if out.dom.preconnect_origins.is_empty() { out.dom.preconnect_origins = scanned.preconnect_origins }
+            if out.dom.font_face_without_display == 0 { out.dom.font_face_without_display = scanned.font_face_without_display }
+        }
+    }
+
+    let libs = out.js_libraries
+    let vuln = out.vulnerable_libraries
+    let mixed = out.mixed_content_urls
+
+    if !out.html.is_empty() {
+        scan_html_resources(out.html, out.is_https, mut libs, mut vuln, mut mixed)
+    }
+
+    // Also inspect network requests for JS libraries and mixed content
+    let ri: u64 = 0
+    while ri < out.requests.len() {
+        let req = out.requests[ri]
+        let rtype = ascii_lower(req.resource_type)
+        if rtype == "script" || ascii_lower(req.url).ends_with(".js") {
+            detect_libs_in_text(req.url, mut libs, mut vuln)
+        }
+        if out.is_https && !req.is_https && ascii_lower(req.url).starts_with("http://") {
+            push_unique_str(mut mixed, req.url.clone())
+        }
+        ri += 1
+    }
+
+    // Also inspect dom.images in case dom was pre-populated without html
+    if out.is_https {
+        let ii: u64 = 0
+        while ii < out.dom.images.len() {
+            let src = out.dom.images[ii].src
+            if ascii_lower(src).starts_with("http://") {
+                push_unique_str(mut mixed, src)
+            }
+            ii += 1
+        }
+    }
+
+    out.js_libraries = libs
+    out.vulnerable_libraries = vuln
+    out.mixed_content_urls = mixed
+    out
+}

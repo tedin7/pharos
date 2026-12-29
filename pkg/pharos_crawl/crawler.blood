@@ -1,0 +1,729 @@
+namespace pharos_crawl
+
+@derive(Copy, Eq)
+pub enum CrawlCdpMode {
+    Smart
+    All
+    StaticOnly
+}
+
+pub struct CrawlConfig {
+    pub max_pages: u64
+    pub max_depth: u64
+    pub timeout_ms: u64
+    pub cdp_mode: CrawlCdpMode
+    pub form_factor: pharos_core.FormFactor
+    pub user_agent: str
+}
+
+pub struct CrawledPage {
+    pub url: str
+    pub final_url: str
+    pub status_code: u64
+    pub headers: Vec<pharos_core.HeaderEntry>
+    pub html: str
+    pub redirect_count: u64
+    pub elapsed_ms: f64
+    pub error: Option<str>
+}
+
+pub struct CrawlSiteResult {
+    pub seed_url: str
+    pub robots: RobotsPolicy
+    pub has_robots_txt: bool
+    pub sitemap_url_count: u64
+    pub pages: Vec<CrawledPage>
+    pub clusters: Vec<UrlCluster>
+    pub cdp_targets: Vec<str>
+}
+
+struct QueueEntry {
+    url: str
+    depth: u64
+}
+
+pub fn default_crawl_config() -> CrawlConfig {
+    CrawlConfig {
+        max_pages: 50
+        max_depth: 3
+        timeout_ms: 15000
+        cdp_mode: .Smart
+        form_factor: .Mobile
+        user_agent: "Pharos/0.1 (+https://github.com/tedin7/pharos)"
+    }
+}
+
+fn find_header_value(headers: Vec<pharos_core.HeaderEntry>, name: str) -> str {
+    for h in headers {
+        if eq_ascii_ci(h.name, name) {
+            return h.value.clone()
+        }
+    }
+    ""
+}
+
+fn extract_mime_type(content_type: str) -> str {
+    let trimmed = content_type.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    match find_byte_from(trimmed, ';', 0) {
+        .Some(idx) => ascii_lower(slice_str(trimmed, 0, idx).trim())
+        .None => ascii_lower(trimmed)
+    }
+}
+
+fn parse_cache_max_age(cache_control: str) -> i64 {
+    let lower = ascii_lower(cache_control)
+    if lower.is_empty() {
+        return -1
+    }
+    if lower.contains("no-store") || lower.contains("no-cache") {
+        return 0
+    }
+    match find_substr_ci_from(lower, "max-age=", 0) {
+        .Some(idx) => {
+            let start = idx + 8
+            let end = start
+            let n = lower.len()
+            while end < n && is_ascii_digit(lower.byte(end)) {
+                end += 1
+            }
+            if end == start {
+                return -1
+            }
+            let num_str = slice_str(lower, start, end)
+            try {
+                std.num.parse_u64(num_str)?.to_i64()
+            } catch {
+                std.Malformed { .. } => -1
+                std.Overflow { .. } => -1
+            }
+        }
+        .None => -1
+    }
+}
+
+fn is_html_headers(headers: Vec<pharos_core.HeaderEntry>) -> bool {
+    let ct = extract_mime_type(find_header_value(headers, "content-type"))
+    if ct.is_empty() {
+        return true
+    }
+    ct == "text/html" || ct == "application/xhtml+xml"
+}
+
+fn is_sitemap_index_xml(xml: str) -> bool {
+    find_substr_ci_from(xml, "<sitemapindex", 0) is .Some
+}
+
+pub fn crawled_page_to_snapshot(
+    page: CrawledPage,
+    robots: RobotsPolicy,
+    has_robots: bool,
+    form_factor: pharos_core.FormFactor,
+) -> pharos_core.PageSnapshot {
+    let eff_final = if page.final_url.is_empty() {
+        page.url.clone()
+    } else {
+        page.final_url.clone()
+    }
+    let https = eff_final.starts_with("https://")
+    let snap = pharos_core.empty_snapshot(page.url)
+    snap.final_url = eff_final.clone()
+    snap.status_code = page.status_code
+    snap.form_factor = form_factor
+    snap.headers = page.headers.clone()
+    snap.html = page.html.clone()
+    snap.robots_txt_valid = robots.valid
+    snap.has_robots_txt = has_robots
+    snap.is_https = https
+    snap.redirects_http_to_https = https
+    snap.redirect_count = page.redirect_count
+
+    if page.status_code > 0 {
+        let ct = extract_mime_type(find_header_value(page.headers, "content-type"))
+        let ce = ascii_lower(find_header_value(page.headers, "content-encoding").trim())
+        let cc = find_header_value(page.headers, "cache-control")
+        let max_age = parse_cache_max_age(cc)
+        let body_len = page.html.len()
+        let req = pharos_core.NetworkRequest {
+            url: eff_final
+            resource_type: "Document"
+            mime_type: if ct.is_empty() { "text/html" } else { ct }
+            status_code: page.status_code
+            protocol: "http/1.1"
+            start_ms: 0.0
+            response_start_ms: page.elapsed_ms
+            end_ms: page.elapsed_ms
+            transfer_bytes: body_len
+            decoded_bytes: body_len
+            is_render_blocking: false
+            is_third_party: false
+            is_https: https
+            cache_max_age_sec: max_age
+            content_encoding: ce
+            initiator_url: ""
+            priority: "VeryHigh"
+        }
+        snap.requests.push(req)
+    }
+
+    snap
+}
+
+pub fn select_cdp_targets(clusters: Vec<UrlCluster>, mode: CrawlCdpMode) -> Vec<str> {
+    let out: Vec<str> = []
+    match mode {
+        .StaticOnly => out
+        .Smart => {
+            let seen: Set<str> = Set.new<str>()
+            for c in clusters {
+                if !c.representative_url.is_empty() && !seen.contains(c.representative_url) {
+                    let _ = seen.insert(c.representative_url.clone())
+                    out.push(c.representative_url.clone())
+                }
+            }
+            out
+        }
+        .All => {
+            let seen: Set<str> = Set.new<str>()
+            for c in clusters {
+                for u in c.urls {
+                    if !u.is_empty() && !seen.contains(u) {
+                        let _ = seen.insert(u.clone())
+                        out.push(u.clone())
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fn elapsed_since_ms(start_ns: u64, end_ns: u64) -> f64 {
+    if end_ns <= start_ns {
+        return 0.0
+    }
+    (end_ns - start_ns).to_f64() / 1_000_000.0
+}
+
+fn error_page(url: str, final_url: str, redirect_count: u64, elapsed_ms: f64, msg: str) -> CrawledPage {
+    CrawledPage {
+        url: url.clone()
+        final_url: final_url.clone()
+        status_code: 0
+        headers: []
+        html: ""
+        redirect_count
+        elapsed_ms
+        error: .Some(msg.clone())
+    }
+}
+
+fn decode_utf8_lossy(data: [u8]) -> str {
+    let res: Result<str, std.Malformed> = try std.text.from_utf8_slice(data)
+    match move res {
+        .Ok(s) => s
+        .Err(_) => {
+            // Fall back to ASCII subset for non-UTF-8 pages/headers (e.g. ISO-8859-1)
+            let out = std.bytes.Bytes.with_capacity(data.len())
+            for b in data {
+                if b < 128 {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte(' ')
+                }
+            }
+            let ascii_res: Result<str, std.Malformed> = try out.to_str()
+            match move ascii_res {
+                .Ok(s) => s
+                .Err(_) => ""
+            }
+        }
+    }
+}
+
+fn convert_client_headers(h: http.ClientHeaders) -> Vec<pharos_core.HeaderEntry> {
+    let out: Vec<pharos_core.HeaderEntry> = []
+    for entry in h.entries() {
+        out.push(pharos_core.HeaderEntry {
+            name: entry.name.clone()
+            value: decode_utf8_lossy(entry.value.view_of())
+        })
+    }
+    out
+}
+
+fn fetch_page_http_with_ua(
+    url: str,
+    timeout_ms: u64,
+    user_agent: str,
+) -> CrawledPage needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let start_ns = std.sys.Clock.now()
+
+    if parse_absolute_url(url) is .None {
+        let end_ns = std.sys.Clock.now()
+        return error_page(url, url, 0, elapsed_since_ms(start_ns, end_ns), "invalid URL: ${url}")
+    }
+
+    let eff_timeout = if timeout_ms == 0 { 15000 } else { timeout_ms }
+    let conn_timeout = if eff_timeout < 10000 { eff_timeout } else { 10000 }
+    let timeout = http.ClientTimeout {
+        connect_ms: conn_timeout
+        headers_ms: eff_timeout
+        total_ms: eff_timeout
+        idle_ms: eff_timeout
+    }
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: true
+        allow_private_ips: true
+    }
+
+    let max_redirects: u64 = 10
+    let cur_url = url.clone()
+    let redirect_count: u64 = 0
+
+    provide {
+        http.DnsLookup
+        http.ClientFetch(fetch_cfg)
+        http.Client.Decompress(16 * 1024 * 1024)
+    } {
+        while true {
+            let base_req = http.ClientRequest.get(cur_url).with_timeout(timeout)
+            let req = if user_agent.is_empty() {
+                move base_req
+            } else {
+                try {
+                    base_req.with_header("User-Agent", user_agent)?
+                } catch {
+                    err => {
+                        let _ = err
+                        http.ClientRequest.get(cur_url).with_timeout(timeout)
+                    }
+                }
+            }
+
+            let resp_res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+            match move resp_res {
+                .Err(err) => {
+                    let end_ns = std.sys.Clock.now()
+                    return error_page(
+                        url,
+                        cur_url,
+                        redirect_count,
+                        elapsed_since_ms(start_ns, end_ns),
+                        err.describe(),
+                    )
+                }
+                .Ok(resp) => {
+                    if is_redirect_status(resp.status) {
+                        if resp.headers.get("location") is .Some(loc) {
+                            let trimmed_loc = loc.trim()
+                            if !trimmed_loc.is_empty() {
+                                if redirect_count >= max_redirects {
+                                    let end_ns = std.sys.Clock.now()
+                                    return error_page(
+                                        url,
+                                        cur_url,
+                                        redirect_count,
+                                        elapsed_since_ms(start_ns, end_ns),
+                                        "too many redirects (>${max_redirects})",
+                                    )
+                                }
+                                match normalize_url(cur_url, trimmed_loc) {
+                                    .Some(next_url) => {
+                                        cur_url = next_url
+                                        redirect_count += 1
+                                        continue
+                                    }
+                                    .None => {
+                                        let end_ns = std.sys.Clock.now()
+                                        return error_page(
+                                            url,
+                                            cur_url,
+                                            redirect_count,
+                                            elapsed_since_ms(start_ns, end_ns),
+                                            "invalid redirect location: ${trimmed_loc}",
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let end_ns = std.sys.Clock.now()
+                    let headers = convert_client_headers(resp.headers)
+                    let html = decode_utf8_lossy(resp.body.view_of())
+                    return CrawledPage {
+                        url: url.clone()
+                        final_url: cur_url
+                        status_code: resp.status.to_u64()
+                        headers
+                        html
+                        redirect_count
+                        elapsed_ms: elapsed_since_ms(start_ns, end_ns)
+                        error: .None
+                    }
+                }
+            }
+        }
+    }
+
+    let end_ns = std.sys.Clock.now()
+    error_page(url, cur_url, redirect_count, elapsed_since_ms(start_ns, end_ns), "unreachable")
+}
+
+pub fn fetch_page_http(
+    url: str,
+    timeout_ms: u64,
+) -> CrawledPage needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fetch_page_http_with_ua(url, timeout_ms, "Pharos/0.1 (+https://github.com/tedin7/pharos)")
+}
+
+fn empty_robots_policy() -> RobotsPolicy {
+    RobotsPolicy {
+        valid: true
+        sitemaps: []
+        disallowed: []
+        allowed: []
+    }
+}
+
+fn collect_crawled_urls(pages: Vec<CrawledPage>, seed_url: str) -> Vec<str> {
+    let urls: Vec<str> = []
+    for p in pages {
+        let u = if !p.final_url.is_empty() && same_origin(seed_url, p.final_url) {
+            p.final_url.clone()
+        } else {
+            p.url.clone()
+        }
+        urls.push(u)
+    }
+    urls
+}
+
+fn filter_enqueue_candidates(
+    links: Vec<str>,
+    seed_url: str,
+    robots: RobotsPolicy,
+    mut queued: Set<str>,
+    next_depth: u64,
+    mut queue: Vec<QueueEntry>,
+) {
+    for link in links {
+        if same_origin(seed_url, link) && !queued.contains(link) && is_path_allowed(robots, link) {
+            let _ = queued.insert(link.clone())
+            queue.push(QueueEntry {
+                url: link.clone()
+                depth: next_depth
+            })
+        }
+    }
+}
+
+pub fn crawl_site(
+    seed_url: str,
+    config: CrawlConfig,
+) -> CrawlSiteResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let .Some(norm_seed) = normalize_url(seed_url, seed_url) else {
+        return CrawlSiteResult {
+            seed_url: seed_url.clone()
+            robots: empty_robots_policy()
+            has_robots_txt: false
+            sitemap_url_count: 0
+            pages: []
+            clusters: []
+            cdp_targets: []
+        }
+    }
+    let .Some(origin) = url_origin(norm_seed) else {
+        return CrawlSiteResult {
+            seed_url: norm_seed
+            robots: empty_robots_policy()
+            has_robots_txt: false
+            sitemap_url_count: 0
+            pages: []
+            clusters: []
+            cdp_targets: []
+        }
+    }
+
+    // Step 1: Fetch robots.txt
+    let robots_url = "${origin}/robots.txt"
+    let robots_page = fetch_page_http_with_ua(robots_url, config.timeout_ms, config.user_agent)
+    let has_robots_txt = robots_page.error is .None && robots_page.status_code >= 200 && robots_page.status_code < 300
+    let robots = if has_robots_txt {
+        parse_robots_txt(robots_page.html, config.user_agent)
+    } else {
+        empty_robots_policy()
+    }
+
+    // Step 2: Fetch sitemap(s) if present
+    let sitemap_queue: Vec<str> = []
+    if !robots.sitemaps.is_empty() {
+        for sm in robots.sitemaps {
+            if normalize_url(origin, sm) is .Some(norm_sm) {
+                sitemap_queue.push(norm_sm)
+            }
+        }
+    } else {
+        sitemap_queue.push("${origin}/sitemap.xml")
+    }
+
+    let sitemap_urls: Vec<str> = []
+    let seen_sitemap_files: Set<str> = Set.new<str>()
+    let seen_sitemap_urls: Set<str> = Set.new<str>()
+    let max_sitemap_files: u64 = 5
+    let fetched_sitemaps: u64 = 0
+    let sm_head: u64 = 0
+    let sm_cap = if config.max_pages == 0 { 0 } else { config.max_pages * 4 }
+
+    while sm_head < sitemap_queue.len() && fetched_sitemaps < max_sitemap_files && sitemap_urls.len() < sm_cap {
+        let sm_url = sitemap_queue[sm_head].clone()
+        sm_head += 1
+        if seen_sitemap_files.contains(sm_url) {
+            continue
+        }
+        let _ = seen_sitemap_files.insert(sm_url.clone())
+        fetched_sitemaps += 1
+
+        let sm_page = fetch_page_http_with_ua(sm_url, config.timeout_ms, config.user_agent)
+        if sm_page.error is .Some || sm_page.status_code < 200 || sm_page.status_code >= 300 {
+            continue
+        }
+        let remaining = sm_cap - sitemap_urls.len()
+        let locs = parse_sitemap_urls(sm_page.html, remaining)
+        if is_sitemap_index_xml(sm_page.html) {
+            for child in locs {
+                if normalize_url(origin, child) is .Some(norm_child) {
+                    if !seen_sitemap_files.contains(norm_child) {
+                        sitemap_queue.push(norm_child)
+                    }
+                }
+            }
+        } else {
+            for loc in locs {
+                if normalize_url(origin, loc) is .Some(norm_loc) {
+                    if same_origin(norm_seed, norm_loc) && !seen_sitemap_urls.contains(norm_loc) {
+                        let _ = seen_sitemap_urls.insert(norm_loc.clone())
+                        sitemap_urls.push(norm_loc)
+                    }
+                }
+            }
+        }
+    }
+
+    let sitemap_url_count = sitemap_urls.len()
+
+    // Step 3: BFS crawl up to max_pages and max_depth
+    let queue: Vec<QueueEntry> = []
+    let queued: Set<str> = Set.new<str>()
+    let _ = queued.insert(norm_seed.clone())
+    queue.push(QueueEntry {
+        url: norm_seed.clone()
+        depth: 0
+    })
+
+    if config.max_depth >= 1 {
+        filter_enqueue_candidates(sitemap_urls, norm_seed, robots, mut queued, 1, mut queue)
+    }
+
+    let pages: Vec<CrawledPage> = []
+    let q_head: u64 = 0
+    while q_head < queue.len() && pages.len() < config.max_pages {
+        let entry_url = queue[q_head].url.clone()
+        let entry_depth = queue[q_head].depth
+        q_head += 1
+
+        let page = fetch_page_http_with_ua(entry_url, config.timeout_ms, config.user_agent)
+        if !page.final_url.is_empty() {
+            if normalize_url(norm_seed, page.final_url) is .Some(norm_final) {
+                let _ = queued.insert(norm_final)
+            }
+        }
+
+        if entry_depth < config.max_depth
+            && page.error is .None
+            && page.status_code >= 200
+            && page.status_code < 400
+            && is_html_headers(page.headers)
+        {
+            let link_base = if page.final_url.is_empty() {
+                page.url.clone()
+            } else {
+                page.final_url.clone()
+            }
+            let links = extract_internal_links(page.html, link_base)
+            filter_enqueue_candidates(links, norm_seed, robots, mut queued, entry_depth + 1, mut queue)
+        }
+
+        pages.push(page)
+    }
+
+    // Step 4: Cluster discovered pages & select CDP targets
+    let crawled_urls = collect_crawled_urls(pages, norm_seed)
+    let clusters = cluster_urls(crawled_urls)
+    let cdp_targets = select_cdp_targets(clusters, config.cdp_mode)
+
+    CrawlSiteResult {
+        seed_url: norm_seed
+        robots
+        has_robots_txt
+        sitemap_url_count
+        pages
+        clusters
+        cdp_targets
+    }
+}
+
+// Pure deterministic offline crawl runner for unit tests (mirrors crawl_site logic without network I/O)
+fn crawl_site_from_fixtures(
+    seed_url: str,
+    config: CrawlConfig,
+    fixtures: Map<str, CrawledPage>,
+) -> CrawlSiteResult {
+    let .Some(norm_seed) = normalize_url(seed_url, seed_url) else {
+        return CrawlSiteResult {
+            seed_url: seed_url.clone()
+            robots: empty_robots_policy()
+            has_robots_txt: false
+            sitemap_url_count: 0
+            pages: []
+            clusters: []
+            cdp_targets: []
+        }
+    }
+    let .Some(origin) = url_origin(norm_seed) else {
+        return CrawlSiteResult {
+            seed_url: norm_seed
+            robots: empty_robots_policy()
+            has_robots_txt: false
+            sitemap_url_count: 0
+            pages: []
+            clusters: []
+            cdp_targets: []
+        }
+    }
+
+    let robots_url = "${origin}/robots.txt"
+    let has_robots_txt = false
+    let robots = empty_robots_policy()
+    if fixtures.lookup(robots_url) is .Some(rp) {
+        if rp.error is .None && rp.status_code >= 200 && rp.status_code < 300 {
+            has_robots_txt = true
+            robots = parse_robots_txt(rp.html, config.user_agent)
+        }
+    }
+
+    let sitemap_queue: Vec<str> = []
+    if !robots.sitemaps.is_empty() {
+        for sm in robots.sitemaps {
+            if normalize_url(origin, sm) is .Some(norm_sm) {
+                sitemap_queue.push(norm_sm)
+            }
+        }
+    } else {
+        sitemap_queue.push("${origin}/sitemap.xml")
+    }
+
+    let sitemap_urls: Vec<str> = []
+    let seen_sitemap_files: Set<str> = Set.new<str>()
+    let seen_sitemap_urls: Set<str> = Set.new<str>()
+    let sm_head: u64 = 0
+    let sm_cap = if config.max_pages == 0 { 0 } else { config.max_pages * 4 }
+    while sm_head < sitemap_queue.len() && sitemap_urls.len() < sm_cap {
+        let sm_url = sitemap_queue[sm_head].clone()
+        sm_head += 1
+        if seen_sitemap_files.contains(sm_url) {
+            continue
+        }
+        let _ = seen_sitemap_files.insert(sm_url.clone())
+        let .Some(sm_page) = fixtures.lookup(sm_url) else {
+            continue
+        }
+        if sm_page.error is .Some || sm_page.status_code < 200 || sm_page.status_code >= 300 {
+            continue
+        }
+        let locs = parse_sitemap_urls(sm_page.html, sm_cap - sitemap_urls.len())
+        if is_sitemap_index_xml(sm_page.html) {
+            for child in locs {
+                if normalize_url(origin, child) is .Some(norm_child) {
+                    if !seen_sitemap_files.contains(norm_child) {
+                        sitemap_queue.push(norm_child)
+                    }
+                }
+            }
+        } else {
+            for loc in locs {
+                if normalize_url(origin, loc) is .Some(norm_loc) {
+                    if same_origin(norm_seed, norm_loc) && !seen_sitemap_urls.contains(norm_loc) {
+                        let _ = seen_sitemap_urls.insert(norm_loc.clone())
+                        sitemap_urls.push(norm_loc)
+                    }
+                }
+            }
+        }
+    }
+
+    let sitemap_url_count = sitemap_urls.len()
+
+    let queue: Vec<QueueEntry> = []
+    let queued: Set<str> = Set.new<str>()
+    let _ = queued.insert(norm_seed.clone())
+    queue.push(QueueEntry {
+        url: norm_seed.clone()
+        depth: 0
+    })
+
+    if config.max_depth >= 1 {
+        filter_enqueue_candidates(sitemap_urls, norm_seed, robots, mut queued, 1, mut queue)
+    }
+
+    let pages: Vec<CrawledPage> = []
+    let q_head: u64 = 0
+    while q_head < queue.len() && pages.len() < config.max_pages {
+        let entry_url = queue[q_head].url.clone()
+        let entry_depth = queue[q_head].depth
+        q_head += 1
+
+        let page = match fixtures.lookup(entry_url) {
+            .Some(p) => p
+            .None => error_page(entry_url, entry_url, 0, 0.0, "not found in fixtures")
+        }
+
+        if entry_depth < config.max_depth
+            && page.error is .None
+            && page.status_code >= 200
+            && page.status_code < 400
+            && is_html_headers(page.headers)
+        {
+            let link_base = if page.final_url.is_empty() {
+                page.url.clone()
+            } else {
+                page.final_url.clone()
+            }
+            let links = extract_internal_links(page.html, link_base)
+            filter_enqueue_candidates(links, norm_seed, robots, mut queued, entry_depth + 1, mut queue)
+        }
+
+        pages.push(page)
+    }
+
+    let crawled_urls = collect_crawled_urls(pages, norm_seed)
+    let clusters = cluster_urls(crawled_urls)
+    let cdp_targets = select_cdp_targets(clusters, config.cdp_mode)
+
+    CrawlSiteResult {
+        seed_url: norm_seed
+        robots
+        has_robots_txt
+        sitemap_url_count
+        pages
+        clusters
+        cdp_targets
+    }
+}

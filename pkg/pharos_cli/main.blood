@@ -1,0 +1,530 @@
+namespace pharos_cli
+
+fn write_stdout_text(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write to stdout")
+            false
+        }
+    }
+}
+
+fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to read file '${path}'")
+            .None
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: file '${path}' is not valid UTF-8")
+            .None
+        }
+    }
+}
+
+fn write_output_file(path: str, label: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if path.is_empty() {
+        return true
+    }
+    try {
+        std.sys.write_text(path, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write ${label} report to '${path}'")
+            false
+        }
+    }
+}
+
+fn elapsed_ms_since(start_ns: u64, end_ns: u64) -> f64 {
+    if end_ns <= start_ns {
+        return 0.0
+    }
+    (end_ns - start_ns).to_f64() / 1_000_000.0
+}
+
+priv fn audit_config_from(options: CliOptions) -> pharos_core.AuditConfig {
+    let cfg = pharos_core.default_config()
+    cfg.form_factor = options.form_factor
+    cfg.throttling = options.throttling
+    cfg
+}
+
+priv fn cdp_config_from(options: CliOptions) -> pharos_cdp.CdpConfig {
+    pharos_cdp.CdpConfig {
+        chrome_path: options.chrome_path.clone()
+        form_factor: options.form_factor
+        throttling: options.throttling
+        timeout_ms: options.timeout_ms
+        headless: true
+        deep_trace: options.deep_trace
+        quiet_ms: options.quiet_ms
+    }
+}
+
+priv fn emit_report(report: pharos_core.AuditReport, options: CliOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !options.json_out.is_empty() {
+        if !write_output_file(options.json_out, "LHR JSON", pharos_core.encode_lhr_json(report)) {
+            return 1
+        }
+    }
+    if !options.html_out.is_empty() {
+        if !write_output_file(options.html_out, "HTML", pharos_core.render_html_report(report)) {
+            return 1
+        }
+    }
+    if !options.sarif_out.is_empty() {
+        if !write_output_file(options.sarif_out, "SARIF", pharos_core.render_sarif(report)) {
+            return 1
+        }
+    }
+    if !options.md_out.is_empty() {
+        if !write_output_file(options.md_out, "Markdown", pharos_core.render_markdown(report)) {
+            return 1
+        }
+    }
+
+    let use_color = !options.no_color && std.sys.Stdio.is_tty(1)
+    let primary = match options.output {
+        .Cli => pharos_core.render_cli_summary(report, use_color)
+        .Json => "${pharos_core.encode_lhr_json(report)}\n"
+        .Html => pharos_core.render_html_report(report)
+        .Sarif => "${pharos_core.render_sarif(report)}\n"
+        .Markdown => pharos_core.render_markdown(report)
+    }
+    if !write_stdout_text(primary) {
+        return 1
+    }
+
+    if !options.compare_path.is_empty() {
+        let .Some(base_raw) = read_text_file(options.compare_path) else {
+            return 1
+        }
+        let baseline = try {
+            pharos_core.parse_lhr_summary(base_raw)?
+        } catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("error: failed to parse baseline LHR JSON '${options.compare_path}'")
+                return 1
+            }
+        }
+        let diff = pharos_core.compare_reports(baseline, report)
+        let diff_md = pharos_core.render_regression_markdown(diff)
+        if options.output == .Cli || options.output == .Markdown {
+            let _ = write_stdout_text("\n${diff_md}")
+        } else {
+            std.sys.Stdio.eprintln(diff_md)
+        }
+    }
+
+    let violations = check_thresholds(report, options.fail_under)
+    if !violations.is_empty() {
+        for v in violations {
+            std.sys.Stdio.eprintln("FAIL: ${v}")
+        }
+        return 1
+    }
+
+    0
+}
+
+fn prof_delta_ms(a: u64, b: u64) -> u64 {
+    if b > a { (b - a) / 1_000_000 } else { 0 }
+}
+
+priv fn try_cdp_audit_url(
+    url: str,
+    options: CliOptions,
+    audit_cfg: pharos_core.AuditConfig,
+) -> Option<pharos_core.AuditReport> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cdp_cfg = cdp_config_from(options)
+    let prof = std.sys.Env.var("PHAROS_PROFILE") == .Some("1")
+    let t_start = std.sys.Clock.now()
+    let total_runs = if options.runs < 1 { 1 } else { options.runs }
+    let reports: Vec<pharos_core.AuditReport> = []
+    let run_idx: u64 = 0
+    while run_idx < total_runs {
+        // Fresh cold Chromium process per run guarantees zero V8/DNS/TLS/font cache leakage across --runs N
+        let t_p0 = std.sys.Clock.now()
+        let pool_res: Result<pharos_cdp.BrowserPool, std.sys.IoError> = try pharos_cdp.BrowserPool.start(cdp_cfg)
+        let pool = match move pool_res {
+            .Ok(p) => p
+            .Err(_) => {
+                if reports.is_empty() { return .None }
+                break
+            }
+        }
+        let t_r0 = std.sys.Clock.now()
+        let cap_opt: Option<pharos_cdp.CdpCapture> = try {
+            .Some(pool.audit_url(url, cdp_cfg)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            }
+        }
+        let t_r1 = std.sys.Clock.now()
+        try {
+            pool.close()?
+        } catch {
+            err => {
+                let _ = err
+            }
+        }
+        if cap_opt is .Some(cap) {
+            reports.push(pharos_core.audit_snapshot_with_trace(cap.snapshot, cap.raw_trace_json, audit_cfg))
+        }
+        let t_r2 = std.sys.Clock.now()
+        if prof {
+            std.sys.Stdio.eprintln("[prof] run#${run_idx + 1} pool_boot=${prof_delta_ms(t_p0,t_r0)}ms cdp_total=${prof_delta_ms(t_r0,t_r1)}ms core_audit=${prof_delta_ms(t_r1,t_r2)}ms")
+        }
+        run_idx += 1
+    }
+    if prof {
+        let t_end = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("[prof] total=${prof_delta_ms(t_start,t_end)}ms")
+    }
+    if reports.is_empty() {
+        return .None
+    }
+    .Some(pharos_core.select_median_report(reports))
+}
+
+priv fn run_audit_url(
+    url: str,
+    options: CliOptions,
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let start_ns = std.sys.Clock.now()
+    let audit_cfg = audit_config_from(options)
+
+    if options.cdp_mode != .StaticOnly {
+        if !options.no_daemon {
+            if try_daemon_audit_url(url, options) is .Some(code) {
+                return code
+            }
+        }
+        if try_cdp_audit_url(url, options, audit_cfg) is .Some(cdp_report) {
+            cdp_report.elapsed_ms = elapsed_ms_since(start_ns, std.sys.Clock.now())
+            return emit_report(cdp_report, options)
+        }
+        std.sys.Stdio.eprintln("note: headless Chromium CDP unavailable; falling back to Stage 1 static HTTP audit")
+    }
+
+    let total_runs = if options.runs < 1 { 1 } else { options.runs }
+    let reports: Vec<pharos_core.AuditReport> = []
+    let run_idx: u64 = 0
+    while run_idx < total_runs {
+        let snap = pharos_crawl.fetch_page_deep_native(url, options.form_factor, options.throttling, options.timeout_ms)
+        if snap.status_code != 0 {
+            reports.push(pharos_core.run_audit(snap, audit_cfg))
+        }
+        run_idx += 1
+    }
+    if reports.is_empty() {
+        std.sys.Stdio.eprintln("error: failed to fetch '${url}'")
+        return 1
+    }
+    let report = pharos_core.select_median_report(reports)
+    report.elapsed_ms = elapsed_ms_since(start_ns, std.sys.Clock.now())
+    emit_report(report, options)
+}
+
+fn render_crawl_cli_summary(
+    crawl: pharos_crawl.CrawlSiteResult,
+    reports: Vec<pharos_core.AuditReport>,
+    elapsed_ms: f64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("Pharos Crawl v")
+    out.push_str(pharos_core.pharos_version())
+    out.push_str(" | ")
+    out.push_str(crawl.seed_url)
+    out.push_str(" (")
+    out.push_u64(crawl.pages.len())
+    out.push_str(" pages, ")
+    out.push_u64(crawl.clusters.len())
+    out.push_str(" clusters, ")
+    out.push_str(std.text.fmt_f64_fixed(elapsed_ms, 1))
+    out.push_str(" ms)\n")
+    out.push_str("----------------------------------------------------------------------\n")
+    out.push_str("Status  Perf  A11y   BP   SEO  URL\n")
+
+    let np = crawl.pages.len()
+    for i in 0..np {
+        let p = crawl.pages[i]
+        out.push_u64(p.status_code)
+        out.push_str("     ")
+        if i < reports.len() {
+            let r = reports[i]
+            let perf = (pharos_core.category_score_value(r, .Performance) * 100.0).round().to_u64()
+            let a11y = (pharos_core.category_score_value(r, .Accessibility) * 100.0).round().to_u64()
+            let bp = (pharos_core.category_score_value(r, .BestPractices) * 100.0).round().to_u64()
+            let seo = (pharos_core.category_score_value(r, .Seo) * 100.0).round().to_u64()
+            out.push_u64(perf)
+            out.push_str("    ")
+            out.push_u64(a11y)
+            out.push_str("    ")
+            out.push_u64(bp)
+            out.push_str("    ")
+            out.push_u64(seo)
+        } else {
+            out.push_str("-     -     -     -")
+        }
+        out.push_str("   ")
+        out.push_str(p.url)
+        if p.error is .Some(err_msg) {
+            out.push_str("  [ERROR: ")
+            out.push_str(err_msg)
+            out.push_str("]")
+        }
+        out.push_str("\n")
+    }
+
+    if !crawl.clusters.is_empty() {
+        out.push_str("\nRoute Template Clusters:\n")
+        for c in crawl.clusters {
+            out.push_str("  ")
+            out.push_str(c.pattern)
+            out.push_str(" (")
+            out.push_u64(c.urls.len())
+            out.push_str(" pages, rep: ")
+            out.push_str(c.representative_url)
+            out.push_str(")\n")
+        }
+    }
+
+    mcp_bytes_to_str(out)
+}
+
+priv fn run_crawl_site(
+    url: str,
+    options: CliOptions,
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+    let start_ns = std.sys.Clock.now()
+    let crawl_cfg = pharos_crawl.default_crawl_config()
+    crawl_cfg.max_pages = options.max_pages
+    crawl_cfg.max_depth = options.max_depth
+    crawl_cfg.timeout_ms = options.timeout_ms
+    crawl_cfg.cdp_mode = options.cdp_mode
+    crawl_cfg.form_factor = options.form_factor
+
+    // Stage 1: Fast native HTTP sweep + template clustering
+    let crawl = pharos_crawl.crawl_site(url, crawl_cfg)
+    let audit_cfg = audit_config_from(options)
+    let reports: Vec<pharos_core.AuditReport> = []
+    for page in crawl.pages {
+        let snap = pharos_crawl.crawled_page_to_snapshot(page, crawl.robots, crawl.has_robots_txt, options.form_factor)
+        let r = pharos_core.run_audit(snap, audit_cfg)
+        reports.push(move r)
+    }
+
+    // Stage 2: Deep Chromium CDP audit on selected route representatives (Smart / All)
+    if options.cdp_mode != .StaticOnly && !crawl.cdp_targets.is_empty() {
+        let cdp_cfg = cdp_config_from(options)
+        let pool_res: Result<pharos_cdp.BrowserPool, std.sys.IoError> = try pharos_cdp.BrowserPool.start(cdp_cfg)
+        match move pool_res {
+            .Ok(pool) => {
+                let cdp_map: Map<str, pharos_core.AuditReport> = Map.new()
+                for target_url in crawl.cdp_targets {
+                    let cap_opt: Option<pharos_cdp.CdpCapture> = try {
+                        .Some(pool.audit_url(target_url, cdp_cfg)?)
+                    } catch {
+                        err => {
+                            let _ = err
+                            .None
+                        }
+                    }
+                    if cap_opt is .Some(cap) {
+                        let deep_r = pharos_core.audit_snapshot_with_trace(cap.snapshot, cap.raw_trace_json, audit_cfg)
+                        cdp_map.insert(target_url.clone(), move deep_r)
+                    }
+                }
+                try {
+                    pool.close()?
+                } catch {
+                    err => {
+                        let _ = err
+                    }
+                }
+
+                let np = crawl.pages.len()
+                for i in 0..np {
+                    let p = crawl.pages[i]
+                    if cdp_map.lookup(p.url) is .Some(dr) {
+                        reports[i] = dr
+                    } else if cdp_map.lookup(p.final_url) is .Some(dr2) {
+                        reports[i] = dr2
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    let elapsed_ms = elapsed_ms_since(start_ns, std.sys.Clock.now())
+    let summary_json = encode_crawl_summary_json(crawl, reports)
+
+    if !options.json_out.is_empty() {
+        if !write_output_file(options.json_out, "crawl JSON", summary_json) {
+            return 1
+        }
+    }
+    if !reports.is_empty() {
+        let first_report = reports[0]
+        if !options.html_out.is_empty() {
+            if !write_output_file(options.html_out, "HTML", pharos_core.render_html_report(first_report)) {
+                return 1
+            }
+        }
+        if !options.sarif_out.is_empty() {
+            if !write_output_file(options.sarif_out, "SARIF", pharos_core.render_sarif(first_report)) {
+                return 1
+            }
+        }
+        if !options.md_out.is_empty() {
+            if !write_output_file(options.md_out, "Markdown", pharos_core.render_markdown(first_report)) {
+                return 1
+            }
+        }
+    }
+
+    let stdout_text = match options.output {
+        .Json => "${summary_json}\n"
+        _ => render_crawl_cli_summary(crawl, reports, elapsed_ms)
+    }
+    if !write_stdout_text(stdout_text) {
+        return 1
+    }
+
+    let any_fail: bool = false
+    let nr = reports.len()
+    for i in 0..nr {
+        let violations = check_thresholds(reports[i], options.fail_under)
+        if !violations.is_empty() {
+            any_fail = true
+            let page_url = if i < crawl.pages.len() { crawl.pages[i].url } else { url }
+            for v in violations {
+                std.sys.Stdio.eprintln("FAIL [${page_url}]: ${v}")
+            }
+        }
+    }
+    if any_fail { 1 } else { 0 }
+}
+
+priv fn run_analyze_trace(
+    path: str,
+    url: str,
+    options: CliOptions,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let start_ns = std.sys.Clock.now()
+    let .Some(trace_json) = read_text_file(path) else {
+        return 1
+    }
+    let eff_url = if url.is_empty() { "file://${path}" } else { url.clone() }
+    let cfg = audit_config_from(options)
+    let report = pharos_core.analyze_chrome_trace(trace_json, eff_url, cfg)
+    report.elapsed_ms = elapsed_ms_since(start_ns, std.sys.Clock.now())
+    emit_report(report, options)
+}
+
+priv fn run_audit_html_file(
+    path: str,
+    url: str,
+    options: CliOptions,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let start_ns = std.sys.Clock.now()
+    let .Some(html) = read_text_file(path) else {
+        return 1
+    }
+    let eff_url = if url.is_empty() { "file://${path}" } else { url.clone() }
+    let cfg = audit_config_from(options)
+    let report = pharos_core.audit_html_static(html, eff_url, cfg)
+    report.elapsed_ms = elapsed_ms_since(start_ns, std.sys.Clock.now())
+    emit_report(report, options)
+}
+
+priv fn run_compare_files(
+    baseline_path: str,
+    current_path: str,
+    options: CliOptions,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(base_raw) = read_text_file(baseline_path) else {
+        return 1
+    }
+    let .Some(curr_raw) = read_text_file(current_path) else {
+        return 1
+    }
+    let baseline = try {
+        pharos_core.parse_lhr_summary(base_raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("error: failed to parse baseline LHR JSON '${baseline_path}'")
+            return 1
+        }
+    }
+    let current = try {
+        pharos_core.parse_lhr_summary(curr_raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("error: failed to parse current LHR JSON '${current_path}'")
+            return 1
+        }
+    }
+
+    let diff = pharos_core.compare_reports(baseline, current)
+    let md = pharos_core.render_regression_markdown(diff)
+    if !options.md_out.is_empty() {
+        if !write_output_file(options.md_out, "Markdown diff", md) {
+            return 1
+        }
+    }
+    if !write_stdout_text(md) {
+        return 1
+    }
+
+    let violations = check_thresholds(current, options.fail_under)
+    if !violations.is_empty() {
+        for v in violations {
+            std.sys.Stdio.eprintln("FAIL: ${v}")
+        }
+        return 1
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let opts = parse_args(argv) catch {
+            ArgError { message } => {
+                std.sys.Stdio.eprintln("error: ${message}\nRun 'pharos --help' for usage.")
+                return 2
+            }
+        }
+        match opts.command {
+            .ShowHelp => {
+                let _ = write_stdout_text(usage_text())
+                0
+            }
+            .ShowVersion => {
+                let ver = pharos_core.pharos_version()
+                let compat = pharos_core.lighthouse_compat_version()
+                let _ = write_stdout_text("pharos ${ver} (Lighthouse ${compat} compat)\n")
+                0
+            }
+            .McpServer => run_mcp_stdio()
+            .Daemon { port, stop } => if stop { stop_daemon(port) } else { run_daemon(port, opts) }
+            .AuditUrl { url } => run_audit_url(url, opts)
+            .CrawlSite { url } => run_crawl_site(url, opts)
+            .AnalyzeTrace { path, url } => run_analyze_trace(path, url, opts)
+            .AuditHtmlFile { path, url } => run_audit_html_file(path, url, opts)
+            .CompareFiles { baseline_path, current_path } => run_compare_files(baseline_path, current_path, opts)
+        }
+    }
+}

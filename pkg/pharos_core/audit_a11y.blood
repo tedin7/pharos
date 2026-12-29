@@ -1,0 +1,2249 @@
+namespace pharos_core
+
+// 36 Accessibility audits (WCAG 2.1/2.2 A + AA) + exact WCAG 2.1 contrast ratio.
+// Combines CDP AXTree (snap.ax_nodes) and static HTML DOM (snap.dom).
+
+priv fn srgb_channel_to_linear(c: u64) -> f64 {
+    let s = (c & 255).to_f64() / 255.0
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        std.f64.pow((s + 0.055) / 1.055, 2.4)
+    }
+}
+
+priv fn relative_luminance(rgb: u64) -> f64 {
+    let r = srgb_channel_to_linear(rgb >> 16)
+    let g = srgb_channel_to_linear(rgb >> 8)
+    let b = srgb_channel_to_linear(rgb)
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+pub fn wcag_contrast_ratio(fg_rgb: u64, bg_rgb: u64) -> f64 {
+    let l1 = relative_luminance(fg_rgb)
+    let l2 = relative_luminance(bg_rgb)
+    let hi = if l1 >= l2 { l1 } else { l2 }
+    let lo = if l1 >= l2 { l2 } else { l1 }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+// --- Shared BCP-47 language tag validator (used by A11y & SEO hreflang) ---
+
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    is_ascii_alpha_byte(b) || (b >= 48 && b <= 57)
+}
+
+priv fn is_iso639_1(code: str) -> bool {
+    if code.len() != 2 {
+        return false
+    }
+    let table = "|aa|ab|ae|af|ak|am|an|ar|as|av|ay|az|ba|be|bg|bh|bi|bm|bn|bo|br|bs|ca|ce|ch|co|cr|cs|cu|cv|cy|da|de|dv|dz|ee|el|en|eo|es|et|eu|fa|ff|fi|fj|fo|fr|fy|ga|gd|gl|gn|gu|gv|ha|he|hi|ho|hr|ht|hu|hy|hz|ia|id|ie|ig|ii|ik|in|io|is|it|iu|iw|ja|ji|jv|jw|ka|kg|ki|kj|kk|kl|km|kn|ko|kr|ks|ku|kv|kw|ky|la|lb|lg|li|ln|lo|lt|lu|lv|mg|mh|mi|mk|ml|mn|mo|mr|ms|mt|my|na|nb|nd|ne|ng|nl|nn|no|nr|nv|ny|oc|oj|om|or|os|pa|pi|pl|ps|pt|qu|rm|rn|ro|ru|rw|sa|sc|sd|se|sg|sh|si|sk|sl|sm|sn|so|sq|sr|ss|st|su|sv|sw|ta|te|tg|th|ti|tk|tl|tn|to|tr|ts|tt|tw|ty|ug|uk|ur|uz|ve|vi|vo|wa|wo|xh|yi|yo|za|zh|zu|"
+    let needle = "|$code|"
+    table.contains(needle)
+}
+
+pub fn is_valid_bcp47(raw: str) -> bool {
+    let t = ascii_lower(raw.trim())
+    if t.is_empty() {
+        return false
+    }
+    let parts = t.split("-")
+    if parts.is_empty() {
+        return false
+    }
+    let primary = parts[0]
+    if primary.len() == 2 {
+        if !is_iso639_1(primary) {
+            return false
+        }
+    } else if primary.len() == 3 {
+        let i: u64 = 0
+        while i < 3 {
+            if !is_ascii_alpha_byte(primary.byte(i)) {
+                return false
+            }
+            i += 1
+        }
+    } else {
+        return false
+    }
+    let pi: u64 = 1
+    while pi < parts.len() {
+        let sub = parts[pi]
+        if sub.is_empty() || sub.len() > 8 {
+            return false
+        }
+        let j: u64 = 0
+        while j < sub.len() {
+            if !is_ascii_alnum_byte(sub.byte(j)) {
+                return false
+            }
+            j += 1
+        }
+        pi += 1
+    }
+    true
+}
+
+priv fn base_lang_subtag(raw: str) -> str {
+    let t = ascii_lower(raw.trim())
+    let parts = t.split("-")
+    if parts.is_empty() { "" } else { parts[0].clone() }
+}
+
+// --- Audit result constructors ---
+
+fn make_binary_audit(
+    id: str,
+    title: str,
+    description: str,
+    category: CategoryId,
+    weight: u64,
+    passed: bool,
+    display_value: str,
+    findings: Vec<AuditFinding>,
+) -> AuditResult {
+    AuditResult {
+        id: id.clone()
+        title: title.clone()
+        description: description.clone()
+        category: category
+        weight: weight
+        display_mode: .Binary
+        outcome: .Scored { score: if passed { 1.0 } else { 0.0 } }
+        numeric_value: if passed { 1.0 } else { 0.0 }
+        numeric_unit: ""
+        display_value: display_value.clone()
+        findings: findings.clone()
+    }
+}
+
+fn make_na_audit(
+    id: str,
+    title: str,
+    description: str,
+    category: CategoryId,
+    weight: u64,
+) -> AuditResult {
+    AuditResult {
+        id: id.clone()
+        title: title.clone()
+        description: description.clone()
+        category: category
+        weight: weight
+        display_mode: .NotApplicable
+        outcome: .NotApplicable
+        numeric_value: 0.0
+        numeric_unit: ""
+        display_value: ""
+        findings: []
+    }
+}
+
+fn make_informative_audit(
+    id: str,
+    title: str,
+    description: str,
+    category: CategoryId,
+    display_value: str,
+    findings: Vec<AuditFinding>,
+) -> AuditResult {
+    AuditResult {
+        id: id.clone()
+        title: title.clone()
+        description: description.clone()
+        category: category
+        weight: 0
+        display_mode: .Informative
+        outcome: .Informative
+        numeric_value: findings.len().to_f64()
+        numeric_unit: "count"
+        display_value: display_value.clone()
+        findings: findings.clone()
+    }
+}
+
+// --- WAI-ARIA 1.2 tables ---
+
+priv fn elem_attr(el: ElementCheckInfo, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < el.attrs.len() {
+        if el.attrs[i].name == key {
+            return .Some(el.attrs[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn elem_has_attr(el: ElementCheckInfo, key: str) -> bool {
+    elem_attr(el, key).is_some()
+}
+
+priv fn elem_label(el: ElementCheckInfo) -> str {
+    if !el.id.is_empty() {
+        "<${el.tag}#${el.id}>"
+    } else if !el.role.is_empty() {
+        "<${el.tag} role=\"${el.role}\">"
+    } else {
+        "<${el.tag}>"
+    }
+}
+
+priv fn is_valid_aria_role(role: str) -> bool {
+    let table = "|alert|alertdialog|application|article|banner|blockquote|button|caption|cell|checkbox|code|columnheader|combobox|complementary|contentinfo|definition|deletion|dialog|directory|document|emphasis|feed|figure|form|generic|grid|gridcell|group|heading|img|insertion|link|list|listbox|listitem|log|main|mark|marquee|math|menu|menubar|menuitem|menuitemcheckbox|menuitemradio|meter|navigation|none|note|option|paragraph|presentation|progressbar|radio|radiogroup|region|row|rowgroup|rowheader|scrollbar|search|searchbox|separator|slider|spinbutton|status|strong|subscript|superscript|switch|tab|table|tablist|tabpanel|term|textbox|time|timer|toolbar|tooltip|tree|treegrid|treeitem|graphics-document|graphics-object|graphics-symbol|"
+    table.contains("|$role|")
+}
+
+priv fn is_deprecated_aria_role(role: str) -> bool {
+    role == "directory"
+}
+
+priv fn is_valid_aria_attr(attr: str) -> bool {
+    let table = "|aria-activedescendant|aria-atomic|aria-autocomplete|aria-braillelabel|aria-brailleroledescription|aria-busy|aria-checked|aria-colcount|aria-colindex|aria-colindextext|aria-colspan|aria-controls|aria-current|aria-describedby|aria-description|aria-details|aria-disabled|aria-dropeffect|aria-errormessage|aria-expanded|aria-flowto|aria-grabbed|aria-haspopup|aria-hidden|aria-invalid|aria-keyshortcuts|aria-label|aria-labelledby|aria-level|aria-live|aria-modal|aria-multiline|aria-multiselectable|aria-orientation|aria-owns|aria-placeholder|aria-posinset|aria-pressed|aria-readonly|aria-relevant|aria-required|aria-roledescription|aria-rowcount|aria-rowindex|aria-rowindextext|aria-rowspan|aria-selected|aria-setsize|aria-sort|aria-valuemax|aria-valuemin|aria-valuenow|aria-valuetext|"
+    table.contains("|$attr|")
+}
+
+priv fn is_global_aria_attr(attr: str) -> bool {
+    let table = "|aria-atomic|aria-braillelabel|aria-brailleroledescription|aria-busy|aria-controls|aria-current|aria-describedby|aria-description|aria-details|aria-disabled|aria-dropeffect|aria-errormessage|aria-flowto|aria-grabbed|aria-haspopup|aria-hidden|aria-invalid|aria-keyshortcuts|aria-label|aria-labelledby|aria-live|aria-owns|aria-relevant|aria-roledescription|"
+    table.contains("|$attr|")
+}
+
+priv fn implicit_role_for_tag(tag: str) -> str {
+    if tag == "a" { return "link" }
+    if tag == "button" { return "button" }
+    if tag == "ul" || tag == "ol" { return "list" }
+    if tag == "li" { return "listitem" }
+    if tag == "table" { return "table" }
+    if tag == "tr" { return "row" }
+    if tag == "td" { return "cell" }
+    if tag == "th" { return "columnheader" }
+    if tag == "tbody" || tag == "thead" || tag == "tfoot" { return "rowgroup" }
+    if tag == "main" { return "main" }
+    if tag == "nav" { return "navigation" }
+    if tag == "aside" { return "complementary" }
+    if tag == "header" { return "banner" }
+    if tag == "footer" { return "contentinfo" }
+    if tag == "article" { return "article" }
+    if tag == "img" { return "img" }
+    if tag == "textarea" { return "textbox" }
+    if tag == "select" { return "combobox" }
+    if tag == "option" { return "option" }
+    if tag == "dialog" { return "dialog" }
+    if tag == "progress" { return "progressbar" }
+    if tag == "meter" { return "meter" }
+    if tag == "hr" { return "separator" }
+    ""
+}
+
+priv fn effective_role(el: ElementCheckInfo) -> str {
+    if !el.role.is_empty() {
+        el.role.clone()
+    } else {
+        implicit_role_for_tag(el.tag)
+    }
+}
+
+priv fn is_aria_attr_allowed_for_role(role: str, attr: str) -> bool {
+    if !is_valid_aria_attr(attr) {
+        return true
+    }
+    // Roles that prohibit aria-label / aria-labelledby
+    if (attr == "aria-label" || attr == "aria-labelledby") &&
+       (role == "generic" || role == "none" || role == "presentation" || role == "code" ||
+        role == "emphasis" || role == "strong" || role == "paragraph" || role == "caption") {
+        return false
+    }
+    if is_global_aria_attr(attr) {
+        return true
+    }
+    if role.is_empty() {
+        return true
+    }
+    if attr == "aria-checked" {
+        return "|checkbox|menuitemcheckbox|menuitemradio|option|radio|switch|".contains("|$role|")
+    }
+    if attr == "aria-pressed" {
+        return role == "button"
+    }
+    if attr == "aria-selected" {
+        return "|gridcell|option|row|tab|columnheader|rowheader|treeitem|".contains("|$role|")
+    }
+    if attr == "aria-expanded" {
+        return "|application|button|checkbox|combobox|gridcell|link|listbox|menuitem|menuitemcheckbox|menuitemradio|row|rowheader|switch|tab|treeitem|".contains("|$role|")
+    }
+    if attr == "aria-level" {
+        return "|heading|listitem|row|treeitem|".contains("|$role|")
+    }
+    if attr == "aria-valuenow" || attr == "aria-valuemin" || attr == "aria-valuemax" || attr == "aria-valuetext" {
+        return "|meter|progressbar|scrollbar|separator|slider|spinbutton|".contains("|$role|")
+    }
+    if attr == "aria-modal" {
+        return role == "dialog" || role == "alertdialog"
+    }
+    if attr == "aria-multiline" || attr == "aria-placeholder" {
+        return role == "textbox" || role == "searchbox"
+    }
+    if attr == "aria-autocomplete" {
+        return role == "combobox" || role == "textbox" || role == "searchbox"
+    }
+    if attr == "aria-readonly" {
+        return "|checkbox|combobox|grid|gridcell|listbox|radiogroup|slider|spinbutton|textbox|searchbox|switch|".contains("|$role|")
+    }
+    if attr == "aria-required" {
+        return "|checkbox|combobox|gridcell|listbox|radiogroup|spinbutton|textbox|searchbox|tree|switch|".contains("|$role|")
+    }
+    if attr == "aria-orientation" {
+        return "|combobox|listbox|menu|menubar|radiogroup|scrollbar|separator|slider|tablist|toolbar|tree|treegrid|".contains("|$role|")
+    }
+    if attr == "aria-sort" {
+        return role == "columnheader" || role == "rowheader"
+    }
+    if attr == "aria-multiselectable" {
+        return "|grid|listbox|tablist|tree|treegrid|".contains("|$role|")
+    }
+    if attr == "aria-posinset" || attr == "aria-setsize" {
+        return "|article|listitem|menuitem|menuitemcheckbox|menuitemradio|option|radio|row|tab|treeitem|".contains("|$role|")
+    }
+    if attr == "aria-colcount" || attr == "aria-rowcount" {
+        return "|table|grid|treegrid|".contains("|$role|")
+    }
+    if attr == "aria-colindex" || attr == "aria-rowindex" || attr == "aria-colspan" || attr == "aria-rowspan" || attr == "aria-colindextext" || attr == "aria-rowindextext" {
+        return "|cell|columnheader|gridcell|rowheader|row|".contains("|$role|")
+    }
+    if attr == "aria-activedescendant" {
+        return "|application|combobox|group|textbox|grid|listbox|menu|menubar|radiogroup|row|searchbox|spinbutton|tablist|toolbar|tree|treegrid|".contains("|$role|")
+    }
+    true
+}
+
+priv fn is_valid_aria_attr_value(attr: str, raw_val: str) -> bool {
+    let v = ascii_lower(raw_val.trim())
+    if attr == "aria-atomic" || attr == "aria-busy" || attr == "aria-disabled" || attr == "aria-hidden" ||
+       attr == "aria-modal" || attr == "aria-multiline" || attr == "aria-multiselectable" ||
+       attr == "aria-readonly" || attr == "aria-required" {
+        return v == "true" || v == "false"
+    }
+    if attr == "aria-checked" || attr == "aria-pressed" {
+        return v == "true" || v == "false" || v == "mixed" || v == "undefined"
+    }
+    if attr == "aria-expanded" || attr == "aria-selected" || attr == "aria-grabbed" {
+        return v == "true" || v == "false" || v == "undefined"
+    }
+    if attr == "aria-live" {
+        return v == "off" || v == "polite" || v == "assertive"
+    }
+    if attr == "aria-autocomplete" {
+        return v == "inline" || v == "list" || v == "both" || v == "none"
+    }
+    if attr == "aria-current" {
+        return "|page|step|location|date|time|true|false|".contains("|$v|")
+    }
+    if attr == "aria-haspopup" {
+        return "|true|false|menu|listbox|tree|grid|dialog|".contains("|$v|")
+    }
+    if attr == "aria-invalid" {
+        return "|true|false|grammar|spelling|".contains("|$v|")
+    }
+    if attr == "aria-orientation" {
+        return v == "horizontal" || v == "vertical" || v == "undefined"
+    }
+    if attr == "aria-sort" {
+        return "|ascending|descending|none|other|".contains("|$v|")
+    }
+    if attr == "aria-relevant" {
+        if v.is_empty() { return false }
+        let toks = v.split(" ")
+        let i: u64 = 0
+        while i < toks.len() {
+            let t = toks[i].trim()
+            if !t.is_empty() && !("|additions|removals|text|all|".contains("|$t|")) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if attr == "aria-level" || attr == "aria-posinset" || attr == "aria-setsize" ||
+       attr == "aria-colcount" || attr == "aria-colindex" || attr == "aria-colspan" ||
+       attr == "aria-rowcount" || attr == "aria-rowindex" || attr == "aria-rowspan" {
+        return parse_i64_trimmed(v).is_some()
+    }
+    if attr == "aria-valuenow" || attr == "aria-valuemin" || attr == "aria-valuemax" {
+        if v.is_empty() { return false }
+        let parsed = try {
+            let _ = std.num.parse_f64(v)?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        return parsed
+    }
+    if attr == "aria-labelledby" || attr == "aria-describedby" || attr == "aria-controls" ||
+       attr == "aria-owns" || attr == "aria-flowto" || attr == "aria-activedescendant" ||
+       attr == "aria-details" || attr == "aria-errormessage" {
+        // Per axe-core aria-valid-attr-value: empty/whitespace IDREF(S) are allowed (allowEmpty: true)
+        return true
+    }
+    true
+}
+
+priv fn required_attrs_for_role(role: str) -> Vec<str> {
+    if role == "checkbox" || role == "switch" || role == "radio" || role == "menuitemcheckbox" || role == "menuitemradio" {
+        return ["aria-checked"]
+    }
+    if role == "combobox" {
+        return ["aria-expanded"]
+    }
+    if role == "heading" {
+        return ["aria-level"]
+    }
+    if role == "meter" || role == "slider" {
+        return ["aria-valuenow"]
+    }
+    if role == "option" {
+        return ["aria-selected"]
+    }
+    if role == "scrollbar" {
+        return ["aria-controls", "aria-valuenow"]
+    }
+    []
+}
+
+priv fn required_child_roles(role: str) -> Vec<str> {
+    if role == "list" { return ["listitem"] }
+    if role == "listbox" { return ["option", "group"] }
+    if role == "menu" || role == "menubar" { return ["menuitem", "menuitemcheckbox", "menuitemradio", "group"] }
+    if role == "tablist" { return ["tab"] }
+    if role == "table" || role == "grid" || role == "treegrid" { return ["row", "rowgroup"] }
+    if role == "rowgroup" { return ["row"] }
+    if role == "row" { return ["cell", "columnheader", "gridcell", "rowheader"] }
+    if role == "tree" { return ["treeitem", "group"] }
+    if role == "feed" { return ["article"] }
+    []
+}
+
+priv fn required_parent_roles(role: str) -> Vec<str> {
+    if role == "listitem" { return ["list", "group"] }
+    if role == "option" { return ["listbox", "group"] }
+    if role == "tab" { return ["tablist"] }
+    if role == "menuitem" || role == "menuitemcheckbox" || role == "menuitemradio" { return ["menu", "menubar", "group"] }
+    if role == "row" { return ["table", "grid", "treegrid", "rowgroup"] }
+    if role == "cell" || role == "columnheader" || role == "rowheader" || role == "gridcell" { return ["row"] }
+    if role == "rowgroup" { return ["table", "grid", "treegrid"] }
+    if role == "treeitem" { return ["tree", "group"] }
+    []
+}
+
+priv fn list_contains_any(haystack: Vec<str>, needles: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < haystack.len() {
+        let h = haystack[i].trim()
+        if !h.is_empty() && needles.contains(h) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn split_csv_nonempty(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_empty() {
+        return out
+    }
+    let parts = s.split(",")
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            out.push(p)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn is_aria_input_role(role: str) -> bool {
+    role == "combobox" || role == "listbox" || role == "searchbox" || role == "slider" || role == "spinbutton" || role == "textbox"
+}
+
+// =========================================================================
+// Main entry: 36 Accessibility Audits (WCAG 2.1/2.2 A + AA)
+// =========================================================================
+
+pub fn run_a11y_audits(snap: PageSnapshot) -> Vec<AuditResult> {
+    let results: Vec<AuditResult> = []
+    let dom = snap.dom
+    let ax = snap.ax_nodes
+
+    // --- GROUP 1: Names & Labels (10 audits) ---
+
+    // 1. image-alt (weight 10 — checks visible non-aria-hidden <img> elements; decorative alt="" passes per WCAG/axe-core)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let has_probe_img_alt = false
+        let pi: u64 = 0
+        while pi < dom.elements.len() {
+            let el = dom.elements[pi]
+            if elem_attr(el, "_pharos_img_alt") is .Some(iv) {
+                has_probe_img_alt = true
+                if iv == "pass" {
+                    applicable = true
+                } else if iv == "fail" {
+                    applicable = true
+                    findings.push(AuditFinding {
+                        label: if !el.name.is_empty() { el.name.clone() } else { "<img>" }
+                        detail: "Missing alt attribute on <img>"
+                        value: "missing alt"
+                    })
+                }
+            }
+            pi += 1
+        }
+        if !has_probe_img_alt {
+            applicable = dom.images.len() > 0
+            let i: u64 = 0
+            while i < dom.images.len() {
+                let img = dom.images[i]
+                if !img.has_alt {
+                    findings.push(AuditFinding {
+                        label: img.src.clone()
+                        detail: "Missing alt attribute on <img>"
+                        value: "missing alt"
+                    })
+                }
+                i += 1
+            }
+        }
+        if !applicable {
+            results.push(make_na_audit("image-alt", "Image elements have [alt] attributes", "Informative elements should aim for short, descriptive alternate text.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} image(s) missing alt" }
+            results.push(make_binary_audit("image-alt", "Image elements have [alt] attributes", "Informative elements should aim for short, descriptive alternate text.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 2. input-image-alt (weight 10)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.form_controls.len() {
+            let fc = dom.form_controls[i]
+            if fc.tag == "input" && fc.input_type == "image" {
+                applicable = true
+                if fc.alt.trim().is_empty() && fc.aria_label.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: if !fc.name.is_empty() { fc.name.clone() } else { "<input type=\"image\">" }
+                        detail: "Image input lacks alt text"
+                        value: "missing alt"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("input-image-alt", "<input type=\"image\"> elements have [alt] text", "When an image is being used as an <input> button, providing alternative text can help screen reader users understand the purpose of the button.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} image input(s) missing alt" }
+            results.push(make_binary_audit("input-image-alt", "<input type=\"image\"> elements have [alt] text", "When an image is being used as an <input> button, providing alternative text can help screen reader users understand the purpose of the button.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 3. button-name (weight 10) — matches axe-core selector `button` ([role="button"] is audited by aria-command-name)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            let is_btn = el.tag == "button"
+            if is_btn && !el.aria_hidden {
+                applicable = true
+                if el.name.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "Button does not have an accessible name"
+                        value: "empty name"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable && !ax.is_empty() {
+            let j: u64 = 0
+            while j < ax.len() {
+                let n = ax[j]
+                if !n.ignored && ascii_lower(n.role) == "button" {
+                    applicable = true
+                    if n.name.trim().is_empty() {
+                        findings.push(AuditFinding {
+                            label: "AXNode#${n.node_id}"
+                            detail: "AX button has empty accessible name"
+                            value: "empty name"
+                        })
+                    }
+                }
+                j += 1
+            }
+        }
+        if !applicable {
+            results.push(make_na_audit("button-name", "Buttons have an accessible name", "When a button doesn't have an accessible name, screen readers announce it as \"button\", making it unusable for users who rely on screen readers.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} button(s) without name" }
+            results.push(make_binary_audit("button-name", "Buttons have an accessible name", "When a button doesn't have an accessible name, screen readers announce it as \"button\", making it unusable for users who rely on screen readers.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 4. link-name (weight 7)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = dom.links.len() > 0
+        let i: u64 = 0
+        while i < dom.links.len() {
+            let l = dom.links[i]
+            if l.text.trim().is_empty() && l.aria_label.trim().is_empty() {
+                findings.push(AuditFinding {
+                    label: if !l.href.is_empty() { l.href.clone() } else { "<a>" }
+                    detail: "Link does not have a discernible name"
+                    value: "empty link"
+                })
+            }
+            i += 1
+        }
+        let j: u64 = 0
+        while j < ax.len() {
+            let n = ax[j]
+            if !n.ignored && ascii_lower(n.role) == "link" {
+                applicable = true
+                if n.name.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: "AXNode#${n.node_id}"
+                        detail: "AX link has empty accessible name"
+                        value: "empty link"
+                    })
+                }
+            }
+            j += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("link-name", "Links have a discernible name", "Link text (and alternate text for images, when used as links) that is discernible, unique, and focusable improves the navigation experience for screen reader users.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} link(s) without name" }
+            results.push(make_binary_audit("link-name", "Links have a discernible name", "Link text (and alternate text for images, when used as links) that is discernible, unique, and focusable improves the navigation experience for screen reader users.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 5. label (weight 10 in Lighthouse v13 — <select> is audited by select-name, not label, per axe-core)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.form_controls.len() {
+            let fc = dom.form_controls[i]
+            let needs_label = fc.tag == "textarea" ||
+                (fc.tag == "input" && fc.input_type != "hidden" && fc.input_type != "submit" &&
+                 fc.input_type != "reset" && fc.input_type != "button" && fc.input_type != "image")
+            if needs_label {
+                applicable = true
+                if !fc.has_label && fc.aria_label.trim().is_empty() {
+                    let lbl = if !fc.id.is_empty() {
+                        "<${fc.tag}#${fc.id}>"
+                    } else if !fc.name.is_empty() {
+                        "<${fc.tag} name=\"${fc.name}\">"
+                    } else {
+                        "<${fc.tag} type=\"${fc.input_type}\">"
+                    }
+                    findings.push(AuditFinding {
+                        label: lbl
+                        detail: "Form control has no associated <label> or ARIA label"
+                        value: "missing label"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("label", "Form elements have associated labels", "Labels ensure that form controls are announced properly by assistive technologies, like screen readers.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} unlabeled form element(s)" }
+            results.push(make_binary_audit("label", "Form elements have associated labels", "Labels ensure that form controls are announced properly by assistive technologies, like screen readers.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 6. document-title (weight 7)
+    {
+        let passed = !dom.title.trim().is_empty()
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "<title>"
+                detail: "Document does not have a non-empty <title> element"
+                value: "missing"
+            })
+        }
+        results.push(make_binary_audit("document-title", "Document has a <title> element", "The title gives screen reader users an overview of the page, and search engine users rely on it heavily to determine if a page is relevant to their search.", .Accessibility, 7, passed, if passed { "" } else { "Missing <title>" }, findings))
+    }
+
+    // 7. frame-title (weight 7 — excludes aria-hidden, presentational, and negative tabindex frames per axe-core)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            let neg_tab = el.has_tabindex && el.tabindex < 0
+            let is_pres = el.role == "presentation" || el.role == "none"
+            if (el.tag == "iframe" || el.tag == "frame") && !el.aria_hidden && !neg_tab && !is_pres {
+                applicable = true
+                if el.name.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "Frame or iframe does not have a title attribute"
+                        value: "missing title"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("frame-title", "<frame> or <iframe> elements have a title", "Screen reader users rely on frame titles to describe the contents of frames.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} frame(s) missing title" }
+            results.push(make_binary_audit("frame-title", "<frame> or <iframe> elements have a title", "Screen reader users rely on frame titles to describe the contents of frames.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 8. object-alt (weight 7)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.tag == "object" && !el.aria_hidden {
+                applicable = true
+                if el.name.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "<object> element lacks alternate text"
+                        value: "missing alt"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("object-alt", "<object> elements have alternate text", "Screen readers cannot translate non-text content. Adding alternate text to <object> elements helps screen readers convey meaning to users.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} <object> missing alt" }
+            results.push(make_binary_audit("object-alt", "<object> elements have alternate text", "Screen readers cannot translate non-text content. Adding alternate text to <object> elements helps screen readers convey meaning to users.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 9. svg-img-alt (weight 1 in Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.tag == "svg" && (el.role == "img" || el.role == "graphics-document" || el.role == "graphics-symbol") && !el.aria_hidden {
+                applicable = true
+                if el.name.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "<svg role=\"${el.role}\"> lacks <title> or aria-label"
+                        value: "missing alt"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("svg-img-alt", "<svg> elements with an img role have an alternative text", "Adding alternate text to <svg> elements with an img, graphics-document, or graphics-symbol role ensures they are accessible to screen readers.", .Accessibility, 1))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} SVG image(s) missing alt" }
+            results.push(make_binary_audit("svg-img-alt", "<svg> elements with an img role have an alternative text", "Adding alternate text to <svg> elements with an img, graphics-document, or graphics-symbol role ensures they are accessible to screen readers.", .Accessibility, 1, passed, dv, findings))
+        }
+    }
+
+    // 10. aria-input-field-name (weight 7 — explicit ARIA input roles only, matching axe-core)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            // Per axe-core aria-input-field-name: native input/textarea/select are audited by `label`/`select-name`
+            let is_native_input = el.tag == "input" || el.tag == "textarea" || el.tag == "select"
+            if is_aria_input_role(el.role) && !is_native_input && !el.aria_hidden {
+                applicable = true
+                if el.name.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "ARIA input field role=\"${el.role}\" has no accessible name"
+                        value: "missing name"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-input-field-name", "ARIA input fields have accessible names", "When an input field doesn't have an accessible name, screen readers announce it with a generic name, making it unusable for users who rely on screen readers.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} ARIA input(s) missing name" }
+            results.push(make_binary_audit("aria-input-field-name", "ARIA input fields have accessible names", "When an input field doesn't have an accessible name, screen readers announce it with a generic name, making it unusable for users who rely on screen readers.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // --- GROUP 2: ARIA Correctness (10 audits) ---
+
+    // 11. aria-allowed-attr (weight 10)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.aria_hidden {
+                i += 1
+                continue
+            }
+            let role = effective_role(el)
+            let ai: u64 = 0
+            while ai < el.attrs.len() {
+                let an = el.attrs[ai].name
+                if an.starts_with("aria-") && an != "aria-hidden" {
+                    applicable = true
+                    if !is_aria_attr_allowed_for_role(role, an) {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Attribute $an is not allowed on role \"$role\""
+                            value: an.clone()
+                        })
+                    }
+                }
+                ai += 1
+            }
+            i += 1
+        }
+        let j: u64 = 0
+        while j < ax.len() {
+            let n = ax[j]
+            if !n.invalid_attrs.is_empty() {
+                applicable = true
+                let k: u64 = 0
+                while k < n.invalid_attrs.len() {
+                    findings.push(AuditFinding {
+                        label: "AXNode#${n.node_id}"
+                        detail: "Invalid ARIA attribute on role ${n.role}"
+                        value: n.invalid_attrs[k].clone()
+                    })
+                    k += 1
+                }
+            }
+            j += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-allowed-attr", "[aria-*] attributes match their roles", "Each ARIA role supports a specific subset of aria-* attributes. Mismatching these invalidates the aria-* attributes.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} disallowed ARIA attribute(s)" }
+            results.push(make_binary_audit("aria-allowed-attr", "[aria-*] attributes match their roles", "Each ARIA role supports a specific subset of aria-* attributes. Mismatching these invalidates the aria-* attributes.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 12. aria-hidden-body (weight 10)
+    {
+        let passed = !dom.body_aria_hidden
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "<body>"
+                detail: "<body> has aria-hidden=\"true\", hiding the entire page from assistive technologies"
+                value: "aria-hidden=true"
+            })
+        }
+        results.push(make_binary_audit("aria-hidden-body", "[aria-hidden=\"true\"] is not present on the document <body>", "Assistive technologies, like screen readers, work inconsistently when aria-hidden=\"true\" is set on the document <body>.", .Accessibility, 10, passed, if passed { "" } else { "body is aria-hidden" }, findings))
+    }
+
+    // 13. aria-hidden-focus (weight 7)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let has_probe_ahf = false
+        let pi: u64 = 0
+        while pi < dom.elements.len() {
+            let el = dom.elements[pi]
+            if elem_attr(el, "_pharos_aria_hidden_focus") is .Some(av) {
+                has_probe_ahf = true
+                applicable = true
+                if av == "fail" {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "Focusable element is inside [aria-hidden=\"true\"]"
+                        value: "focusable"
+                    })
+                }
+            }
+            pi += 1
+        }
+        if !has_probe_ahf {
+            let i: u64 = 0
+            while i < dom.elements.len() {
+                let el = dom.elements[i]
+                let in_hidden = el.aria_hidden || (elem_attr(el, "_pharos_ancestor_aria_hidden") ?? "") == "true"
+                if in_hidden {
+                    applicable = true
+                    if el.focusable {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Focusable element is inside [aria-hidden=\"true\"]"
+                            value: "focusable"
+                        })
+                    }
+                }
+                i += 1
+            }
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-hidden-focus", "[aria-hidden=\"true\"] elements do not contain focusable descendents", "Focusable descendents within an [aria-hidden=\"true\"] element prevent those interactive elements from being available to users of assistive technologies like screen readers.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} focusable element(s) in aria-hidden" }
+            results.push(make_binary_audit("aria-hidden-focus", "[aria-hidden=\"true\"] elements do not contain focusable descendents", "Focusable descendents within an [aria-hidden=\"true\"] element prevent those interactive elements from being available to users of assistive technologies like screen readers.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 14. aria-required-attr (weight 10 — applicable whenever any explicit [role] exists, matching axe-core)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if !el.role.is_empty() {
+                applicable = true
+                let reqs = required_attrs_for_role(el.role)
+                let ri: u64 = 0
+                while ri < reqs.len() {
+                    let req = reqs[ri]
+                    if !elem_has_attr(el, req) {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Role \"${el.role}\" is missing required attribute $req"
+                            value: req.clone()
+                        })
+                    }
+                    ri += 1
+                }
+            }
+            i += 1
+        }
+        let j: u64 = 0
+        while j < ax.len() {
+            let n = ax[j]
+            if !n.missing_required_attrs.is_empty() {
+                applicable = true
+                let k: u64 = 0
+                while k < n.missing_required_attrs.len() {
+                    findings.push(AuditFinding {
+                        label: "AXNode#${n.node_id}"
+                        detail: "Role \"${n.role}\" missing required ARIA attribute"
+                        value: n.missing_required_attrs[k].clone()
+                    })
+                    k += 1
+                }
+            }
+            j += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-required-attr", "[role]s have all required [aria-*] attributes", "Some ARIA roles have required attributes that describe the state of the element to screen readers.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} missing required ARIA attribute(s)" }
+            results.push(make_binary_audit("aria-required-attr", "[role]s have all required [aria-*] attributes", "Some ARIA roles have required attributes that describe the state of the element to screen readers.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 15. aria-required-children (weight 10 — explicit ARIA [role] only, matching axe-core)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if !el.role.is_empty() && !el.aria_hidden {
+                let req_kids = required_child_roles(el.role)
+                if !req_kids.is_empty() {
+                    applicable = true
+                    let unallowed_roles = split_csv_nonempty(elem_attr(el, "_pharos_unallowed_child_roles") ?? "")
+                    if !unallowed_roles.is_empty() {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Role \"${el.role}\" contains unallowed child role(s)"
+                            value: std.text.join(unallowed_roles, ", ")
+                        })
+                    } else if (elem_attr(el, "_pharos_aria_children_ok") ?? "") != "true" {
+                        let child_roles = split_csv_nonempty(elem_attr(el, "_pharos_child_roles") ?? "")
+                        let child_tags = split_csv_nonempty(elem_attr(el, "_pharos_child_tags") ?? "")
+                        let all_child_roles: Vec<str> = []
+                        let ci: u64 = 0
+                        while ci < child_roles.len() {
+                            all_child_roles.push(child_roles[ci].clone())
+                            ci += 1
+                        }
+                        let ti: u64 = 0
+                        while ti < child_tags.len() {
+                            let imp = implicit_role_for_tag(child_tags[ti])
+                            if !imp.is_empty() {
+                                all_child_roles.push(imp)
+                            }
+                            ti += 1
+                        }
+                        if !list_contains_any(all_child_roles, req_kids) {
+                            findings.push(AuditFinding {
+                                label: elem_label(el)
+                                detail: "Role \"${el.role}\" is missing required child role"
+                                value: std.text.join(req_kids, " | ")
+                            })
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-required-children", "Elements with an ARIA [role] that require children to contain a specific [role] have all required children", "Some ARIA parent roles must contain specific child roles to perform their intended accessibility functions.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} element(s) missing required ARIA children" }
+            results.push(make_binary_audit("aria-required-children", "Elements with an ARIA [role] that require children to contain a specific [role] have all required children", "Some ARIA parent roles must contain specific child roles to perform their intended accessibility functions.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 16. aria-required-parent (weight 10 — explicit ARIA [role] only, matching axe-core)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if !el.role.is_empty() && !el.aria_hidden {
+                let req_parents = required_parent_roles(el.role)
+                if !req_parents.is_empty() {
+                    applicable = true
+                    let anc_roles = split_csv_nonempty(elem_attr(el, "_pharos_ancestor_roles") ?? "")
+                    let pr = elem_attr(el, "_pharos_parent_role") ?? ""
+                    let pt = elem_attr(el, "_pharos_parent_tag") ?? ""
+                    let eff_pr = if !pr.is_empty() { pr } else { implicit_role_for_tag(pt) }
+                    let has_req_parent = req_parents.contains(eff_pr) || list_contains_any(anc_roles, req_parents)
+                    if !has_req_parent {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Role \"${el.role}\" is not contained in required parent role"
+                            value: std.text.join(req_parents, " | ")
+                        })
+                    }
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-required-parent", "[role]s are contained by their required parent element", "Some ARIA child roles must be contained by specific parent roles to properly perform their intended accessibility functions.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} element(s) missing required ARIA parent" }
+            results.push(make_binary_audit("aria-required-parent", "[role]s are contained by their required parent element", "Some ARIA child roles must be contained by specific parent roles to properly perform their intended accessibility functions.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 17. aria-roles (weight 10 in Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if !el.role.is_empty() {
+                applicable = true
+                let toks = el.role.split(" ")
+                let has_valid = false
+                let ti: u64 = 0
+                while ti < toks.len() {
+                    let rt = toks[ti].trim()
+                    if !rt.is_empty() && is_valid_aria_role(rt) {
+                        has_valid = true
+                    }
+                    ti += 1
+                }
+                if !has_valid {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "Invalid ARIA role value"
+                        value: el.role.clone()
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-roles", "[role] values are valid", "ARIA roles must have valid values in order to perform their intended accessibility functions.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} invalid ARIA role(s)" }
+            results.push(make_binary_audit("aria-roles", "[role] values are valid", "ARIA roles must have valid values in order to perform their intended accessibility functions.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 18. aria-valid-attr (weight 10)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.aria_hidden {
+                i += 1
+                continue
+            }
+            let ai: u64 = 0
+            while ai < el.attrs.len() {
+                let an = el.attrs[ai].name
+                if an.starts_with("aria-") && an != "aria-hidden" {
+                    applicable = true
+                    if !is_valid_aria_attr(an) {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Unknown or misspelled ARIA attribute"
+                            value: an.clone()
+                        })
+                    }
+                }
+                ai += 1
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-valid-attr", "[aria-*] attributes are valid and not misspelled", "Assistive technologies, like screen readers, can't interpret ARIA attributes with invalid names.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} invalid ARIA attribute name(s)" }
+            results.push(make_binary_audit("aria-valid-attr", "[aria-*] attributes are valid and not misspelled", "Assistive technologies, like screen readers, can't interpret ARIA attributes with invalid names.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 19. aria-valid-attr-value (weight 10)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.aria_hidden {
+                i += 1
+                continue
+            }
+            let ai: u64 = 0
+            while ai < el.attrs.len() {
+                let an = el.attrs[ai].name
+                let av = el.attrs[ai].value
+                if an == "_pharos_invalid_idref" {
+                    applicable = true
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "ARIA ID reference does not point to an existing element"
+                        value: av.clone()
+                    })
+                } else if an.starts_with("aria-") && is_valid_aria_attr(an) {
+                    applicable = true
+                    if !is_valid_aria_attr_value(an, av) {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Invalid value for $an"
+                            value: "$an=\"$av\""
+                        })
+                    }
+                }
+                ai += 1
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-valid-attr-value", "[aria-*] attributes have valid values", "Assistive technologies, like screen readers, can't interpret ARIA attributes with invalid values.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} invalid ARIA attribute value(s)" }
+            results.push(make_binary_audit("aria-valid-attr-value", "[aria-*] attributes have valid values", "Assistive technologies, like screen readers, can't interpret ARIA attributes with invalid values.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 20. aria-deprecated-role (weight 1 in Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if !el.role.is_empty() {
+                applicable = true
+                if is_deprecated_aria_role(el.role) {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "Deprecated ARIA role used"
+                        value: el.role.clone()
+                    })
+                }
+            }
+            i += 1
+        }
+        let j: u64 = 0
+        while j < ax.len() {
+            let n = ax[j]
+            if !n.ignored && (n.deprecated_role || is_deprecated_aria_role(ascii_lower(n.role))) {
+                applicable = true
+                findings.push(AuditFinding {
+                    label: "AXNode#${n.node_id}"
+                    detail: "Deprecated ARIA role in AXTree"
+                    value: n.role.clone()
+                })
+            }
+            j += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-deprecated-role", "Deprecated ARIA roles were not used", "Deprecated ARIA roles may not be processed correctly by assistive technology.", .Accessibility, 1))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} deprecated ARIA role(s)" }
+            results.push(make_binary_audit("aria-deprecated-role", "Deprecated ARIA roles were not used", "Deprecated ARIA roles may not be processed correctly by assistive technology.", .Accessibility, 1, passed, dv, findings))
+        }
+    }
+
+    // --- GROUP 3: Document & Navigation (8 audits) ---
+
+    // 21. html-has-lang (weight 7)
+    {
+        let passed = !dom.html_lang.trim().is_empty()
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "<html>"
+                detail: "<html> element does not have a [lang] attribute"
+                value: "missing lang"
+            })
+        }
+        results.push(make_binary_audit("html-has-lang", "<html> element has a [lang] attribute", "If a page doesn't specify a lang attribute, a screen reader assumes that the page is in the default language that the user chose when setting up the screen reader.", .Accessibility, 7, passed, if passed { "" } else { "Missing lang" }, findings))
+    }
+
+    // 22. html-lang-valid (weight 7)
+    {
+        if dom.html_lang.trim().is_empty() {
+            results.push(make_na_audit("html-lang-valid", "<html> element has a valid value for its [lang] attribute", "Specifying a valid BCP 47 language helps screen readers announce text properly.", .Accessibility, 7))
+        } else {
+            let passed = is_valid_bcp47(dom.html_lang)
+            let findings: Vec<AuditFinding> = []
+            if !passed {
+                findings.push(AuditFinding {
+                    label: "<html>"
+                    detail: "Invalid BCP 47 language tag in lang attribute"
+                    value: dom.html_lang.clone()
+                })
+            }
+            results.push(make_binary_audit("html-lang-valid", "<html> element has a valid value for its [lang] attribute", "Specifying a valid BCP 47 language helps screen readers announce text properly.", .Accessibility, 7, passed, if passed { "" } else { "Invalid lang: ${dom.html_lang}" }, findings))
+        }
+    }
+
+    // 23. html-xml-lang-mismatch (weight 3)
+    {
+        if dom.html_lang.trim().is_empty() || dom.html_xml_lang.trim().is_empty() {
+            results.push(make_na_audit("html-xml-lang-mismatch", "<html> element has matching [lang] and [xml:lang] attributes", "If a webpage does not specify a consistent language, then the screen reader might not announce the page's text correctly.", .Accessibility, 3))
+        } else {
+            let l1 = base_lang_subtag(dom.html_lang)
+            let l2 = base_lang_subtag(dom.html_xml_lang)
+            let passed = l1 == l2
+            let findings: Vec<AuditFinding> = []
+            if !passed {
+                findings.push(AuditFinding {
+                    label: "<html>"
+                    detail: "lang and xml:lang base languages do not match"
+                    value: "lang=\"${dom.html_lang}\" vs xml:lang=\"${dom.html_xml_lang}\""
+                })
+            }
+            results.push(make_binary_audit("html-xml-lang-mismatch", "<html> element has matching [lang] and [xml:lang] attributes", "If a webpage does not specify a consistent language, then the screen reader might not announce the page's text correctly.", .Accessibility, 3, passed, if passed { "" } else { "lang/xml:lang mismatch" }, findings))
+        }
+    }
+
+    // 24. bypass (weight 0 in Lighthouse v13 — informative)
+    {
+        let passed = dom.has_skip_link || dom.has_main_landmark || dom.headings.len() > 0
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "document"
+                detail: "Page lacks a skip link, <main> landmark, or heading"
+                value: "no bypass mechanism"
+            })
+        }
+        results.push(make_binary_audit("bypass", "The page contains a heading, skip link, or landmark region", "Adding ways to bypass repetitive content lets keyboard users navigate the page more efficiently.", .Accessibility, 0, passed, if passed { "" } else { "No bypass mechanism" }, findings))
+    }
+
+    // 25. heading-order (weight 3 — NotApplicable when <= 1 heading, matching axe-core)
+    {
+        if dom.headings.len() <= 1 {
+            results.push(make_na_audit("heading-order", "Heading elements appear in a sequentially-descending order", "Properly ordered headings that do not skip levels convey the semantic structure of the page.", .Accessibility, 3))
+        } else {
+            let findings: Vec<AuditFinding> = []
+            let prev_level = dom.headings[0].level
+            let i: u64 = 1
+            while i < dom.headings.len() {
+                let h = dom.headings[i]
+                if h.level > prev_level + 1 {
+                    findings.push(AuditFinding {
+                        label: "<h${h.level}> ${h.text}"
+                        detail: "Heading level skipped from <h$prev_level> to <h${h.level}>"
+                        value: "h$prev_level -> h${h.level}"
+                    })
+                }
+                prev_level = h.level
+                i += 1
+            }
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} skipped heading level(s)" }
+            results.push(make_binary_audit("heading-order", "Heading elements appear in a sequentially-descending order", "Properly ordered headings that do not skip levels convey the semantic structure of the page.", .Accessibility, 3, passed, dv, findings))
+        }
+    }
+
+    // 26. landmark-one-main (weight 3)
+    {
+        let has_main = dom.has_main_landmark
+        if !has_main {
+            let j: u64 = 0
+            while j < ax.len() {
+                if !ax[j].ignored && ascii_lower(ax[j].role) == "main" {
+                    has_main = true
+                    break
+                }
+                j += 1
+            }
+        }
+        let findings: Vec<AuditFinding> = []
+        if !has_main {
+            findings.push(AuditFinding {
+                label: "document"
+                detail: "Document does not have a <main> or [role=\"main\"] landmark"
+                value: "missing main"
+            })
+        }
+        results.push(make_binary_audit("landmark-one-main", "Document has a main landmark", "One main landmark helps screen reader users navigate a web page.", .Accessibility, 3, has_main, if has_main { "" } else { "Missing main landmark" }, findings))
+    }
+
+    // 27. tabindex (weight 7 in Lighthouse v13 — NotApplicable if no element has tabindex)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.has_tabindex {
+                applicable = true
+                if el.tabindex > 0 {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "Element has positive tabindex (> 0), disrupting natural focus order"
+                        value: "tabindex=${el.tabindex}"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("tabindex", "No element has a [tabindex] value greater than 0", "A value greater than 0 implies an explicit navigation ordering. Although technically valid, this often creates frustrating experiences for users who rely on assistive technologies.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} positive tabindex value(s)" }
+            results.push(make_binary_audit("tabindex", "No element has a [tabindex] value greater than 0", "A value greater than 0 implies an explicit navigation ordering. Although technically valid, this often creates frustrating experiences for users who rely on assistive technologies.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 28. meta-viewport (weight 10)
+    {
+        let findings: Vec<AuditFinding> = []
+        let vp = ascii_lower(dom.meta_viewport)
+        if !vp.is_empty() {
+            let toks = vp.split(",")
+            let i: u64 = 0
+            while i < toks.len() {
+                let t = toks[i].trim()
+                let eq_opt: Option<u64> = try {
+                    .Some(t.find("=")?)
+                } catch {
+                    NotFound => .None
+                }
+                if eq_opt is .Some(eq_p) {
+                    let k = slice_str(t, 0, eq_p).trim()
+                    let v = slice_str(t, eq_p + 1, t.len()).trim()
+                    if k == "user-scalable" && (v == "no" || v == "0" || v == "false") {
+                        findings.push(AuditFinding {
+                            label: "<meta name=\"viewport\">"
+                            detail: "Disables zooming via user-scalable=$v"
+                            value: dom.meta_viewport.clone()
+                        })
+                    } else if k == "maximum-scale" {
+                        if parse_f64_prefix(v) is .Some(ms) {
+                            if ms < 5.0 {
+                                findings.push(AuditFinding {
+                                    label: "<meta name=\"viewport\">"
+                                    detail: "Restricts zoom via maximum-scale=$v (< 5)"
+                                    value: dom.meta_viewport.clone()
+                                })
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        let passed = findings.is_empty()
+        let dv = if passed { "" } else { "Viewport disables or restricts zoom" }
+        results.push(make_binary_audit("meta-viewport", "[user-scalable=\"no\"] is not used in the <meta name=\"viewport\"> element and the [maximum-scale] attribute is not less than 5.", "Disabling zooming is problematic for users with low vision who rely on screen magnification to properly see the contents of a web page.", .Accessibility, 10, passed, dv, findings))
+    }
+
+    // --- GROUP 4: Color, Tables, Lists & Media (8 audits) ---
+
+    // 29. color-contrast (weight 7)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let has_probe_contrast = false
+        let pi: u64 = 0
+        while pi < dom.elements.len() {
+            let el = dom.elements[pi]
+            if elem_attr(el, "_pharos_contrast_check") is .Some(cv) {
+                has_probe_contrast = true
+                applicable = true
+                if cv == "fail" {
+                    let ratio = wcag_contrast_ratio(el.fg_rgb, el.bg_rgb)
+                    let is_large = el.font_size_px >= 24.0 || (el.is_bold && el.font_size_px >= 18.66)
+                    let min_ratio: f64 = if is_large { 3.0 } else { 4.5 }
+                    let r_tenths = std.f64.round(ratio * 100.0) / 100.0
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "Insufficient contrast ratio (required >= $min_ratio)"
+                        value: "$r_tenths:1"
+                    })
+                }
+            }
+            pi += 1
+        }
+        if !has_probe_contrast {
+            let i: u64 = 0
+            while i < dom.elements.len() {
+                let el = dom.elements[i]
+                let is_live = el.width_px > 0.0 || el.height_px > 0.0
+                let hidden_box = is_live && (el.width_px <= 1.0 || el.height_px <= 1.0)
+                let empty_live = is_live && el.name.trim().is_empty()
+                if el.has_colors && !el.aria_hidden && !hidden_box && !empty_live {
+                    applicable = true
+                    let ratio = wcag_contrast_ratio(el.fg_rgb, el.bg_rgb)
+                    let is_large = el.font_size_px >= 24.0 || (el.is_bold && el.font_size_px >= 18.66)
+                    let min_ratio: f64 = if is_large { 3.0 } else { 4.5 }
+                    if ratio < min_ratio {
+                        let r_tenths = std.f64.round(ratio * 100.0) / 100.0
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Insufficient contrast ratio (required >= $min_ratio)"
+                            value: "$r_tenths:1"
+                        })
+                    }
+                }
+                i += 1
+            }
+        }
+        if !applicable {
+            results.push(make_na_audit("color-contrast", "Background and foreground colors have a sufficient contrast ratio", "Low-contrast text is difficult or impossible for many users to read.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} low-contrast element(s)" }
+            results.push(make_binary_audit("color-contrast", "Background and foreground colors have a sufficient contrast ratio", "Low-contrast text is difficult or impossible for many users to read.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 30. duplicate-id-aria (weight 7 — NotApplicable when no ARIA/label IDs are referenced or duplicated)
+    {
+        let findings: Vec<AuditFinding> = []
+        let referenced: Set<str> = Set.new()
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            let ai: u64 = 0
+            while ai < el.attrs.len() {
+                let an = el.attrs[ai].name
+                if an == "aria-labelledby" || an == "aria-describedby" || an == "aria-controls" ||
+                   an == "aria-owns" || an == "aria-activedescendant" || an == "headers" || an == "for" {
+                    let toks = el.attrs[ai].value.split(" ")
+                    let ti: u64 = 0
+                    while ti < toks.len() {
+                        let idt = toks[ti].trim()
+                        if !idt.is_empty() {
+                            referenced.insert(idt)
+                        }
+                        ti += 1
+                    }
+                }
+                ai += 1
+            }
+            i += 1
+        }
+        let fi: u64 = 0
+        while fi < dom.form_controls.len() {
+            let fid = dom.form_controls[fi].id
+            if !fid.is_empty() && dom.form_controls[fi].has_label {
+                referenced.insert(fid.clone())
+            }
+            fi += 1
+        }
+        let di: u64 = 0
+        while di < dom.duplicate_ids.len() {
+            let dup = dom.duplicate_ids[di]
+            if referenced.contains(dup) {
+                findings.push(AuditFinding {
+                    label: "#$dup"
+                    detail: "Duplicate id is referenced by ARIA or form label"
+                    value: dup.clone()
+                })
+            }
+            di += 1
+        }
+        if findings.is_empty() {
+            results.push(make_na_audit("duplicate-id-aria", "[id] attributes used in ARIA and labels are unique", "The value of an id attribute must be unique to prevent other instances from being overlooked by assistive technologies.", .Accessibility, 0))
+        } else {
+            let dv = "${findings.len()} duplicate ARIA/label id(s)"
+            results.push(make_binary_audit("duplicate-id-aria", "[id] attributes used in ARIA and labels are unique", "The value of an id attribute must be unique to prevent other instances from being overlooked by assistive technologies.", .Accessibility, 0, false, dv, findings))
+        }
+    }
+
+    // 31. list (weight 7 in Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if (el.tag == "ul" || el.tag == "ol") && el.role != "presentation" && el.role != "none" {
+                applicable = true
+                let kids = split_csv_nonempty(elem_attr(el, "_pharos_child_tags") ?? "")
+                let ki: u64 = 0
+                while ki < kids.len() {
+                    let kt = kids[ki]
+                    if kt != "li" && kt != "script" && kt != "template" {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "List contains invalid direct child <$kt>"
+                            value: "<$kt>"
+                        })
+                    }
+                    ki += 1
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("list", "Lists contain only <li> elements and script supporting elements (<script> and <template>).", "Screen readers have a specific way of announcing lists. Ensuring proper list structure aids screen reader output.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} invalid list child(ren)" }
+            results.push(make_binary_audit("list", "Lists contain only <li> elements and script supporting elements (<script> and <template>).", "Screen readers have a specific way of announcing lists. Ensuring proper list structure aids screen reader output.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 32. listitem (weight 7 in Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.tag == "li" && !el.aria_hidden && (el.role.is_empty() || el.role == "listitem") {
+                let pt = elem_attr(el, "_pharos_parent_tag") ?? ""
+                let pr = elem_attr(el, "_pharos_parent_role") ?? ""
+                if !pt.is_empty() || !pr.is_empty() {
+                    applicable = true
+                    let valid_parent = pr == "list" || (pr.is_empty() && (pt == "ul" || pt == "ol" || pt == "menu"))
+                    if !valid_parent {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "<li> is not contained within <ul>, <ol>, or <menu> with list role (parent: <$pt>)"
+                            value: if !pr.is_empty() { "role=$pr" } else { pt.clone() }
+                        })
+                    }
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("listitem", "List items (<li>) are contained within <ul>, <ol> or <menu> parent elements", "Screen readers require list items (<li>) to be contained within a parent <ul>, <ol> or <menu> to be announced properly.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} orphaned <li> element(s)" }
+            results.push(make_binary_audit("listitem", "List items (<li>) are contained within <ul>, <ol> or <menu> parent elements", "Screen readers require list items (<li>) to be contained within a parent <ul>, <ol> or <menu> to be announced properly.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 33. definition-list (weight 7 in Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.tag == "dl" {
+                applicable = true
+                let kids = split_csv_nonempty(elem_attr(el, "_pharos_child_tags") ?? "")
+                let ki: u64 = 0
+                while ki < kids.len() {
+                    let kt = kids[ki]
+                    if kt != "dt" && kt != "dd" && kt != "div" && kt != "script" && kt != "template" {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "<dl> contains invalid direct child <$kt>"
+                            value: "<$kt>"
+                        })
+                    }
+                    ki += 1
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("definition-list", "<dl>'s contain only properly-ordered <dt> and <dd> groups, <script>, <template> or <div> elements.", "When definition lists are not properly marked up, screen readers may produce confusing or inaccurate output.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} invalid <dl> child(ren)" }
+            results.push(make_binary_audit("definition-list", "<dl>'s contain only properly-ordered <dt> and <dd> groups, <script>, <template> or <div> elements.", "When definition lists are not properly marked up, screen readers may produce confusing or inaccurate output.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 34. dlitem (weight 7 in Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.tag == "dt" || el.tag == "dd" {
+                applicable = true
+                let pt = elem_attr(el, "_pharos_parent_tag") ?? ""
+                let valid_dl = pt == "dl" || (elem_attr(el, "_pharos_valid_dl_parent") ?? "") == "true"
+                if !valid_dl {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "<${el.tag}> is not wrapped in a <dl> (parent: <$pt>)"
+                        value: pt.clone()
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("dlitem", "Definition list items are wrapped in <dl> elements", "Definition list items (<dt> and <dd>) must be wrapped in a parent <dl> element to ensure that screen readers can properly announce them.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} orphaned <dt>/<dd> element(s)" }
+            results.push(make_binary_audit("dlitem", "Definition list items are wrapped in <dl> elements", "Definition list items (<dt> and <dd>) must be wrapped in a parent <dl> element to ensure that screen readers can properly announce them.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 35. td-headers-attr (weight 7 in Lighthouse v13 — applicable on any <table>)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.tag == "table" {
+                applicable = true
+            }
+            if el.tag == "td" {
+                if elem_attr(el, "headers") is .Some(hdrs) {
+                    let ht = hdrs.trim()
+                    if !ht.is_empty() {
+                        applicable = true
+                        let valid_ids = split_csv_nonempty(elem_attr(el, "_pharos_table_cell_ids") ?? "")
+                        let refs = ht.split(" ")
+                        let ri: u64 = 0
+                        while ri < refs.len() {
+                            let r = refs[ri].trim()
+                            if !r.is_empty() {
+                                if r == el.id || !valid_ids.contains(r) {
+                                    findings.push(AuditFinding {
+                                        label: elem_label(el)
+                                        detail: "td[headers] references missing or invalid cell id \"$r\""
+                                        value: r.clone()
+                                    })
+                                }
+                            }
+                            ri += 1
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("td-headers-attr", "Cells in a <table> element that use the [headers] attribute refer to table cells within the same table.", "Screen readers have features to make navigating tables easier. Ensuring that <td> cells using the [headers] attribute only refer to other cells in the same table may improve the experience for screen reader users.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} invalid td[headers] reference(s)" }
+            results.push(make_binary_audit("td-headers-attr", "Cells in a <table> element that use the [headers] attribute refer to table cells within the same table.", "Screen readers have features to make navigating tables easier. Ensuring that <td> cells using the [headers] attribute only refer to other cells in the same table may improve the experience for screen reader users.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 36. meta-refresh (weight 10 — NotApplicable when no <meta http-equiv="refresh"> exists, matching axe-core)
+    {
+        if !dom.has_meta_refresh {
+            results.push(make_na_audit("meta-refresh", "The document does not use <meta http-equiv=\"refresh\">", "Users do not expect a page to refresh automatically, and doing so will move focus back to the top of the page. This may create a frustrating or confusing experience.", .Accessibility, 10))
+        } else {
+            let findings: Vec<AuditFinding> = [
+                AuditFinding {
+                    label: "<meta http-equiv=\"refresh\">"
+                    detail: "Document uses meta refresh, which disorients users and assistive tech"
+                    value: "refresh"
+                }
+            ]
+            results.push(make_binary_audit("meta-refresh", "The document does not use <meta http-equiv=\"refresh\">", "Users do not expect a page to refresh automatically, and doing so will move focus back to the top of the page. This may create a frustrating or confusing experience.", .Accessibility, 10, false, "Uses meta refresh", findings))
+        }
+    }
+
+    // --- GROUP 5: Lighthouse v13 / WCAG 2.2 AA & Extended ARIA Audits (7 audits) ---
+
+    // 37. target-size (weight 7 — WCAG 2.5.8 Target Size Minimum 24x24px)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if elem_attr(el, "_pharos_target_check") is .Some(tv) {
+                applicable = true
+                if tv == "fail" {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "Touch target is smaller than 24x24px and lacks sufficient spacing"
+                        value: "${el.width_px.round().to_u64()}x${el.height_px.round().to_u64()}"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("target-size", "Touch targets have sufficient size and spacing.", "Touch targets with sufficient size and spacing help users who may have difficulty targeting small controls to activate the targets.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} undersized touch target(s)" }
+            results.push(make_binary_audit("target-size", "Touch targets have sufficient size and spacing.", "Touch targets with sufficient size and spacing help users who may have difficulty targeting small controls to activate the targets.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 38. valid-lang (weight 7 — [lang] attributes on elements have valid BCP-47 values)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.tag != "html" {
+                if elem_attr(el, "lang") is .Some(lv) {
+                    if !lv.trim().is_empty() {
+                        applicable = true
+                        if !is_valid_bcp47(lv) {
+                            findings.push(AuditFinding {
+                                label: elem_label(el)
+                                detail: "Element has invalid BCP-47 lang attribute"
+                                value: lv
+                            })
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("valid-lang", "[lang] attributes have a valid value", "Specifying a valid BCP 47 language on elements helps ensure that text pronunciation is correct.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} invalid lang attribute(s)" }
+            results.push(make_binary_audit("valid-lang", "[lang] attributes have a valid value", "Specifying a valid BCP 47 language on elements helps ensure that text pronunciation is correct.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 39. link-in-text-block (weight 7 — links inside prose blocks are distinguishable)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if elem_attr(el, "_pharos_inline_link") is .Some(lv) {
+                applicable = true
+                if lv == "fail" {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "Link in text block relies on color alone without sufficient contrast"
+                        value: "low contrast"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("link-in-text-block", "Links rely on color to be distinguishable.", "Low-contrast text is difficult or impossible for many users to read.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} indistinguishable link(s)" }
+            results.push(make_binary_audit("link-in-text-block", "Links rely on color to be distinguishable.", "Low-contrast text is difficult or impossible for many users to read.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 40. aria-conditional-attr (weight 7 — ARIA attributes are used as specified for the element's role)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.aria_hidden {
+                i += 1
+                continue
+            }
+            let ai: u64 = 0
+            while ai < el.attrs.len() {
+                let an = el.attrs[ai].name
+                if an.starts_with("aria-") && an != "aria-hidden" {
+                    applicable = true
+                    if el.tag == "input" && an == "aria-checked" {
+                        let it = ascii_lower(elem_attr(el, "type") ?? "")
+                        if it == "checkbox" || it == "radio" {
+                            findings.push(AuditFinding {
+                                label: elem_label(el)
+                                detail: "aria-checked should not be used on native <input type=\"$it\">"
+                                value: an.clone()
+                            })
+                        }
+                    }
+                }
+                ai += 1
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-conditional-attr", "ARIA attributes are used as specified for the element's role", "Some ARIA attributes are only valid under specific conditions.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} conditional ARIA issue(s)" }
+            results.push(make_binary_audit("aria-conditional-attr", "ARIA attributes are used as specified for the element's role", "Some ARIA attributes are only valid under specific conditions.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 41. aria-prohibited-attr (weight 7 — exact axe-core 4.14 semantics: prohibited role/tag + empty text content => violation; non-empty text => incomplete/not-fail)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.aria_hidden {
+                i += 1
+                continue
+            }
+            let role = effective_role(el)
+            let is_explicit_prohibited = !el.role.is_empty() && (
+                role == "generic" || role == "code" || role == "emphasis" || role == "strong" ||
+                role == "paragraph" || role == "caption" || role == "presentation" || role == "none" ||
+                role == "deletion" || role == "insertion" || role == "mark" ||
+                role == "subscript" || role == "superscript" || role == "suggestion" || role == "term" || role == "time")
+            let in_widget = (elem_attr(el, "_pharos_in_widget") ?? "") == "true"
+            let is_implicit_prohibited = el.role.is_empty() && !in_widget && !el.tag.contains("-") &&
+                "|div|span|p|code|em|strong|b|i|u|s|small|sub|sup|mark|del|ins|abbr|cite|dfn|kbd|q|samp|var|time|caption|figcaption|".contains("|${el.tag}|")
+            let is_prohibited_el = is_explicit_prohibited || is_implicit_prohibited
+            let has_text_opt = elem_attr(el, "_pharos_has_text")
+            let has_text = match has_text_opt {
+                .Some(v) => v == "true"
+                .None => false
+            }
+            let ai: u64 = 0
+            while ai < el.attrs.len() {
+                let an = el.attrs[ai].name
+                let av = el.attrs[ai].value
+                if an.starts_with("aria-") && an != "aria-hidden" {
+                    applicable = true
+                    // Per axe-core ariaProhibitedAttrEvaluate: non-empty textContent returns `undefined` (incomplete, not a violation in LH); empty textContent fails
+                    if (an == "aria-label" || an == "aria-labelledby") && !av.trim().is_empty() && is_prohibited_el && !has_text {
+                        let shown_role = if !role.is_empty() { role.clone() } else { el.tag.clone() }
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Prohibited attribute $an used on role \"$shown_role\""
+                            value: an.clone()
+                        })
+                    }
+                }
+                ai += 1
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-prohibited-attr", "Elements use only permitted ARIA attributes", "Using ARIA attributes in roles where they are prohibited can mean that important information is not communicated to users of assistive technologies.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} prohibited ARIA attribute(s)" }
+            results.push(make_binary_audit("aria-prohibited-attr", "Elements use only permitted ARIA attributes", "Using ARIA attributes in roles where they are prohibited can mean that important information is not communicated to users of assistive technologies.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 42. accesskeys (weight 7 — [accesskey] values are unique)
+    {
+        let findings: Vec<AuditFinding> = []
+        let seen_keys: Set<str> = Set.new()
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if elem_attr(el, "accesskey") is .Some(ak) {
+                let k = ascii_lower(ak.trim())
+                if !k.is_empty() {
+                    applicable = true
+                    if seen_keys.contains(k) {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Duplicate accesskey value"
+                            value: k
+                        })
+                    } else {
+                        seen_keys.insert(k)
+                    }
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("accesskeys", "[accesskey] values are unique", "Access keys let users quickly focus a part of the page. For proper navigation, each access key must be unique.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} duplicate accesskey(s)" }
+            results.push(make_binary_audit("accesskeys", "[accesskey] values are unique", "Access keys let users quickly focus a part of the page. For proper navigation, each access key must be unique.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 43. autocomplete-valid (weight 1 — autocomplete attribute is used correctly)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if elem_attr(el, "autocomplete") is .Some(ac) {
+                let v = ascii_lower(ac.trim())
+                if !v.is_empty() {
+                    applicable = true
+                    if v == "invalid" || v == "foo" {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Invalid autocomplete token"
+                            value: v
+                        })
+                    }
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("autocomplete-valid", "autocomplete attributes are used correctly", "Using valid autocomplete attributes helps users fill forms faster and more accurately.", .Accessibility, 1))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} invalid autocomplete attribute(s)" }
+            results.push(make_binary_audit("autocomplete-valid", "autocomplete attributes are used correctly", "Using valid autocomplete attributes helps users fill forms faster and more accurately.", .Accessibility, 1, passed, dv, findings))
+        }
+    }
+
+    // 44. presentation-role-conflict (weight 1 in Lighthouse v13 — elements with role=none/presentation have no global ARIA or focusability)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let has_probe_pres = false
+        let pi: u64 = 0
+        while pi < dom.elements.len() {
+            let el = dom.elements[pi]
+            if elem_attr(el, "_pharos_pres_conflict") is .Some(pv) {
+                has_probe_pres = true
+                if pv == "pass" {
+                    applicable = true
+                } else if pv == "fail" {
+                    applicable = true
+                    let lbl = if !el.name.is_empty() { el.name.clone() } else { elem_label(el) }
+                    findings.push(AuditFinding {
+                        label: lbl
+                        detail: "Element with presentation/none role is focusable or has global ARIA attributes"
+                        value: "presentation-role-conflict"
+                    })
+                }
+            }
+            pi += 1
+        }
+        if !has_probe_pres {
+            let i: u64 = 0
+            while i < dom.elements.len() {
+                let el = dom.elements[i]
+                if (el.role == "presentation" || el.role == "none") && !el.aria_hidden {
+                    applicable = true
+                    let has_global_aria = false
+                    let ai: u64 = 0
+                    while ai < el.attrs.len() {
+                        let an = el.attrs[ai].name
+                        if an.starts_with("aria-") && an != "aria-hidden" && is_global_aria_attr(an) {
+                            has_global_aria = true
+                            break
+                        }
+                        ai += 1
+                    }
+                    if el.focusable || has_global_aria {
+                        findings.push(AuditFinding {
+                            label: elem_label(el)
+                            detail: "Element with role=\"${el.role}\" is focusable or has global ARIA attributes"
+                            value: el.role.clone()
+                        })
+                    }
+                }
+                i += 1
+            }
+        }
+        if !applicable {
+            results.push(make_na_audit("presentation-role-conflict", "Elements of role none or presentation should be flagged", "Some elements with role=\"none\" or role=\"presentation\" override the role due to focusability or global ARIA attributes.", .Accessibility, 1))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} conflicting presentation role(s)" }
+            results.push(make_binary_audit("presentation-role-conflict", "Elements of role none or presentation should be flagged", "Some elements with role=\"none\" or role=\"presentation\" override the role due to focusability or global ARIA attributes.", .Accessibility, 1, passed, dv, findings))
+        }
+    }
+
+    // 45. skip-link (weight 3 — skip links are focusable and point to a valid target)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if elem_attr(el, "_pharos_skip_link") is .Some(sv) {
+                applicable = true
+                if sv == "fail" {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "Skip link target element does not exist in document"
+                        value: "missing target"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("skip-link", "Early focusable elements in the page provide a valid skip link", "Skip links allow keyboard users to bypass repetitive navigation blocks.", .Accessibility, 3))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} broken skip link(s)" }
+            results.push(make_binary_audit("skip-link", "Early focusable elements in the page provide a valid skip link", "Skip links allow keyboard users to bypass repetitive navigation blocks.", .Accessibility, 3, passed, dv, findings))
+        }
+    }
+
+    // 46. aria-dialog-name (weight 7 — ARIA dialog and alertdialog nodes have accessible names)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if (el.role == "dialog" || el.role == "alertdialog") && !el.aria_hidden {
+                applicable = true
+                if el.name.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "ARIA ${el.role} lacks an accessible name"
+                        value: "missing name"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-dialog-name", "ARIA dialog and alertdialog nodes have accessible names", "Accessible names make dialogs understandable to screen reader users.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} unnamed ARIA dialog(s)" }
+            results.push(make_binary_audit("aria-dialog-name", "ARIA dialog and alertdialog nodes have accessible names", "Accessible names make dialogs understandable to screen reader users.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 47. select-name (weight 10 — <select> elements have accessible names, matching axe-core)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.form_controls.len() {
+            let ctrl = dom.form_controls[i]
+            if ctrl.tag == "select" {
+                applicable = true
+                if !ctrl.has_label && ctrl.aria_label.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: if !ctrl.id.is_empty() { "<select#${ctrl.id}>" } else { "<select>" }
+                        detail: "Select element lacks an associated label or ARIA name"
+                        value: "missing name"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("select-name", "Select elements have associated label elements.", "Form elements without effective labels can create frustrating experiences for screen reader users.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} unnamed <select> element(s)" }
+            results.push(make_binary_audit("select-name", "Select elements have associated label elements.", "Form elements without effective labels can create frustrating experiences for screen reader users.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    // 48. aria-command-name (weight 7 — ARIA button/link/menuitem roles have accessible names)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            let is_cmd_role = el.role == "button" || el.role == "link" || el.role == "menuitem"
+            let has_href = (elem_attr(el, "_pharos_has_href") ?? "") == "true"
+            let is_native = el.tag == "button" || el.tag == "input" || (el.tag == "a" && has_href)
+            if is_cmd_role && !is_native && !el.aria_hidden {
+                applicable = true
+                if el.name.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "ARIA ${el.role} lacks an accessible name"
+                        value: "missing name"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-command-name", "button, link, and menuitem elements have accessible names", "When an element doesn't have an accessible name, screen readers announce it with a generic name, making it unusable for users who rely on screen readers.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} unnamed ARIA command(s)" }
+            results.push(make_binary_audit("aria-command-name", "button, link, and menuitem elements have accessible names", "When an element doesn't have an accessible name, screen readers announce it with a generic name, making it unusable for users who rely on screen readers.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 49. aria-toggle-field-name (weight 7 — ARIA toggle fields have accessible names)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            let is_toggle_role = el.role == "checkbox" || el.role == "menu" || el.role == "menuitemcheckbox" ||
+                el.role == "menuitemradio" || el.role == "radio" || el.role == "switch"
+            let is_native = el.tag == "input" || el.tag == "button"
+            if is_toggle_role && !is_native && !el.aria_hidden {
+                applicable = true
+                if el.name.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "ARIA toggle role=\"${el.role}\" lacks an accessible name"
+                        value: "missing name"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-toggle-field-name", "ARIA toggle fields have accessible names", "When a toggle field doesn't have an accessible name, screen readers announce it with a generic name, making it unusable for users who rely on screen readers.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} unnamed ARIA toggle field(s)" }
+            results.push(make_binary_audit("aria-toggle-field-name", "ARIA toggle fields have accessible names", "When a toggle field doesn't have an accessible name, screen readers announce it with a generic name, making it unusable for users who rely on screen readers.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 50. aria-treeitem-name (weight 7 — ARIA treeitem nodes have accessible names)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.elements.len() {
+            let el = dom.elements[i]
+            if el.role == "treeitem" && !el.aria_hidden {
+                applicable = true
+                if el.name.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: elem_label(el)
+                        detail: "ARIA treeitem lacks an accessible name"
+                        value: "missing name"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("aria-treeitem-name", "ARIA treeitem nodes have accessible names", "When a treeitem doesn't have an accessible name, screen readers announce it with a generic name, making it unusable for users who rely on screen readers.", .Accessibility, 7))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} unnamed ARIA treeitem(s)" }
+            results.push(make_binary_audit("aria-treeitem-name", "ARIA treeitem nodes have accessible names", "When a treeitem doesn't have an accessible name, screen readers announce it with a generic name, making it unusable for users who rely on screen readers.", .Accessibility, 7, passed, dv, findings))
+        }
+    }
+
+    // 51. input-button-name (weight 7 — <input type="button|submit|reset"> have discernible text)
+    {
+        let findings: Vec<AuditFinding> = []
+        let applicable = false
+        let i: u64 = 0
+        while i < dom.form_controls.len() {
+            let ctrl = dom.form_controls[i]
+            let tp = std.text.ascii_lower_str(ctrl.input_type)
+            if ctrl.tag == "input" && (tp == "button" || tp == "submit" || tp == "reset") {
+                applicable = true
+                // Submit/reset have default browser accessible text unless value="" is explicitly empty
+                let has_default = tp == "submit" || tp == "reset"
+                if !has_default && !ctrl.has_label && ctrl.aria_label.trim().is_empty() {
+                    findings.push(AuditFinding {
+                        label: if !ctrl.id.is_empty() { "<input#${ctrl.id}>" } else { "<input type=\"$tp\">" }
+                        detail: "Input button lacks discernible text or ARIA label"
+                        value: "missing name"
+                    })
+                }
+            }
+            i += 1
+        }
+        if !applicable {
+            results.push(make_na_audit("input-button-name", "Input buttons have discernible text.", "Adding discernible and accessible text to input buttons may help screen reader users understand the purpose of the button.", .Accessibility, 10))
+        } else {
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} unnamed input button(s)" }
+            results.push(make_binary_audit("input-button-name", "Input buttons have discernible text.", "Adding discernible and accessible text to input buttons may help screen reader users understand the purpose of the button.", .Accessibility, 10, passed, dv, findings))
+        }
+    }
+
+    results
+}

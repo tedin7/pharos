@@ -1,0 +1,431 @@
+namespace pharos_cdp
+
+test "parse_ax_tree_json parses wrapped CDP reply with roles, links, and ARIA checks" {
+    let payload = r#"{
+        "result": {
+            "nodes": [
+                {
+                    "nodeId": "1",
+                    "ignored": false,
+                    "role": { "type": "role", "value": "RootWebArea" },
+                    "name": { "type": "computedString", "value": "Home" },
+                    "childIds": ["2", "3", "4", "5"]
+                },
+                {
+                    "nodeId": "2",
+                    "ignored": false,
+                    "role": { "type": "role", "value": "checkbox" },
+                    "name": { "type": "computedString", "value": "Accept terms" },
+                    "parentId": "1",
+                    "properties": [
+                        { "name": "focusable", "value": { "type": "booleanOrUndefined", "value": true } }
+                    ]
+                },
+                {
+                    "nodeId": "3",
+                    "ignored": false,
+                    "role": { "type": "role", "value": "button" },
+                    "name": { "type": "computedString", "value": "Save" },
+                    "properties": [
+                        { "name": "focusable", "value": { "type": "booleanOrUndefined", "value": true } },
+                        { "name": "aria-expanded", "value": { "type": "token", "value": "maybe" } },
+                        { "name": "aria-bogus", "value": { "type": "string", "value": "x" } }
+                    ]
+                },
+                {
+                    "nodeId": "4",
+                    "ignored": false,
+                    "role": { "type": "role", "value": "directory" },
+                    "name": { "type": "computedString", "value": "Index" }
+                },
+                {
+                    "nodeId": "5",
+                    "ignored": true,
+                    "role": { "type": "role", "value": "slider" },
+                    "name": { "type": "computedString", "value": "Hidden slider" }
+                }
+            ]
+        }
+    }"#
+    let nodes = parse_ax_tree_json(payload)
+    assert(nodes.len() == 5)
+
+    // Root node resolves child_roles
+    assert(nodes[0].role == "RootWebArea")
+    assert(nodes[0].child_roles.len() == 4)
+    assert(nodes[0].child_roles[0] == "checkbox")
+
+    // Checkbox missing required aria-checked, focusable=true, parent_role=RootWebArea
+    assert(nodes[1].focusable)
+    assert(nodes[1].parent_role == "RootWebArea")
+    assert(nodes[1].missing_required_attrs.contains("aria-checked"))
+    assert(nodes[1].invalid_attrs.is_empty())
+
+    // Button resolves parent_role via reverse childIds link and flags invalid attrs
+    assert(nodes[2].parent_role == "RootWebArea")
+    assert(nodes[2].invalid_attrs.len() == 2)
+
+    // Directory is deprecated
+    assert(nodes[3].deprecated_role)
+
+    // Ignored slider does not report missing_required_attrs
+    assert(nodes[4].ignored)
+    assert(nodes[4].missing_required_attrs.is_empty())
+}
+
+test "parse_ax_tree_json accepts unwrapped nodes object and valid checkbox" {
+    let payload = r#"{
+        "nodes": [
+            {
+                "nodeId": "10",
+                "ignored": false,
+                "role": { "type": "role", "value": "checkbox" },
+                "name": { "type": "computedString", "value": "Subscribe" },
+                "properties": [
+                    { "name": "checked", "value": { "type": "tristate", "value": "true" } },
+                    { "name": "focusable", "value": { "type": "booleanOrUndefined", "value": true } }
+                ]
+            },
+            {
+                "nodeId": "11",
+                "ignored": false,
+                "role": { "type": "role", "value": "separator" },
+                "name": { "type": "computedString", "value": "Divider" },
+                "properties": [
+                    { "name": "focusable", "value": { "type": "booleanOrUndefined", "value": true } }
+                ]
+            }
+        ]
+    }"#
+    let nodes = parse_ax_tree_json(payload)
+    assert(nodes.len() == 2)
+    assert(nodes[0].missing_required_attrs.is_empty())
+    assert(nodes[0].invalid_attrs.is_empty())
+    assert(nodes[1].missing_required_attrs.contains("aria-valuenow"))
+}
+
+test "parse_css_coverage_json handles CDP ruleUsage with disjoint and nested rules" {
+    let payload = r#"{
+        "result": {
+            "ruleUsage": [
+                { "styleSheetId": "s1", "sourceURL": "https://example.com/app.css", "startOffset": 0, "endOffset": 100, "used": true },
+                { "styleSheetId": "s1", "startOffset": 100, "endOffset": 300, "used": false },
+                { "styleSheetId": "s2", "startOffset": 0, "endOffset": 200, "used": true },
+                { "styleSheetId": "s2", "startOffset": 50, "endOffset": 150, "used": false }
+            ]
+        }
+    }"#
+    let entries = parse_css_coverage_json(payload)
+    assert(entries.len() == 2)
+    assert(entries[0].url == "https://example.com/app.css")
+    assert(entries[0].kind == "css")
+    assert(entries[0].total_bytes == 300)
+    assert(entries[0].unused_bytes == 200)
+
+    // Nested unused range [50,150) inside used [0,200) -> 100 used, 100 unused
+    assert(entries[1].url == "stylesheet:s2")
+    assert(entries[1].total_bytes == 200)
+    assert(entries[1].unused_bytes == 100)
+}
+
+test "parse_css_coverage_json supports array style entries format" {
+    let payload = r#"[
+        { "url": "https://example.com/theme.css", "text": "body{color:red}.unused{display:none}", "ranges": [{ "start": 0, "end": 15 }] }
+    ]"#
+    let entries = parse_css_coverage_json(payload)
+    assert(entries.len() == 1)
+    assert(entries[0].url == "https://example.com/theme.css")
+    assert(entries[0].total_bytes == 36)
+    assert(entries[0].unused_bytes == 21)
+}
+
+test "parse_js_coverage_json handles V8 nested block ranges and merge_coverage sums accurately" {
+    let js_payload = r#"{
+        "result": {
+            "result": [
+                {
+                    "scriptId": "42",
+                    "url": "https://example.com/bundle.js",
+                    "functions": [
+                        {
+                            "functionName": "",
+                            "isBlockCoverage": true,
+                            "ranges": [
+                                { "startOffset": 0, "endOffset": 1000, "count": 1 },
+                                { "startOffset": 200, "endOffset": 600, "count": 0 },
+                                { "startOffset": 300, "endOffset": 400, "count": 2 }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    }"#
+    let js_entries = parse_js_coverage_json(js_payload)
+    assert(js_entries.len() == 1)
+    assert(js_entries[0].url == "https://example.com/bundle.js")
+    assert(js_entries[0].kind == "js")
+    assert(js_entries[0].total_bytes == 1000)
+    // Unused: [200,300) (100) + [400,600) (200) = 300
+    assert(js_entries[0].unused_bytes == 300)
+
+    let css_entries = parse_css_coverage_json(r#"{"ruleUsage":[{"styleSheetId":"c1","startOffset":0,"endOffset":500,"used":false}]}"#)
+    let summary = merge_coverage(css_entries, js_entries)
+    assert(summary.css_total_bytes == 500)
+    assert(summary.css_unused_bytes == 500)
+    assert(summary.js_total_bytes == 1000)
+    assert(summary.js_unused_bytes == 300)
+    assert(summary.entries.len() == 2)
+}
+
+test "parse_dom_probe_json parses colors, images, resources, mixed content, console, and libraries" {
+    let probe = r#"{
+        "finalUrl": "https://shop.example.com/",
+        "statusCode": 200,
+        "redirectCount": 1,
+        "outerHTML": "<!doctype html><html lang=\"en\"><body><h1>Shop</h1></body></html>",
+        "dom": {
+            "totalNodes": 420,
+            "maxDepth": 14,
+            "maxChildren": 28,
+            "hasDoctype": true,
+            "charset": "UTF-8",
+            "htmlLang": "en",
+            "title": "Example Shop",
+            "metaDescription": "Fast storefront",
+            "metaViewport": "width=device-width, initial-scale=1",
+            "hasMainLandmark": true,
+            "smallTextPct": 4.5,
+            "smallTapTargets": 2,
+            "images": [
+                {
+                    "src": "https://shop.example.com/hero.jpg",
+                    "alt": "Hero banner",
+                    "hasAlt": true,
+                    "hasWidth": true,
+                    "hasHeight": true,
+                    "widthAttr": 800,
+                    "heightAttr": 400,
+                    "naturalWidth": 1600,
+                    "naturalHeight": 800,
+                    "displayedWidth": 400,
+                    "displayedHeight": 200,
+                    "loading": "eager",
+                    "fetchPriority": "high",
+                    "isOffscreen": false,
+                    "format": "jpeg",
+                    "transferBytes": 95000
+                }
+            ],
+            "elements": [
+                {
+                    "tag": "p",
+                    "id": "tagline",
+                    "role": "",
+                    "name": "Sale today",
+                    "fgRgb": 7829367,
+                    "bgRgb": 16777215,
+                    "hasColors": true,
+                    "fontSizePx": 16.0,
+                    "isBold": false,
+                    "widthPx": 320.0,
+                    "heightPx": 24.0
+                }
+            ]
+        },
+        "resources": [
+            {
+                "name": "https://shop.example.com/app.css",
+                "initiatorType": "link",
+                "nextHopProtocol": "h2",
+                "startTime": 12.0,
+                "responseStart": 40.0,
+                "responseEnd": 85.0,
+                "transferSize": 12000,
+                "decodedBodySize": 36000,
+                "renderBlockingStatus": "blocking"
+            },
+            {
+                "name": "http://cdn.insecure.example/widget.js",
+                "initiatorType": "script",
+                "nextHopProtocol": "http/1.1",
+                "startTime": 50.0,
+                "responseStart": 90.0,
+                "responseEnd": 140.0,
+                "transferSize": 45000,
+                "decodedBodySize": 120000
+            }
+        ],
+        "consoleErrors": [
+            { "source": "javascript", "level": "error", "text": "TypeError: x is undefined", "url": "https://shop.example.com/app.js" }
+        ],
+        "jsLibraries": ["React@18.2.0", "jQuery@3.3.1"],
+        "perf": {
+            "ttfbMs": 110.0,
+            "fcpMs": 420.0,
+            "lcpMs": 1250.0,
+            "lcpSelector": "img.hero",
+            "cls": 0.04
+        }
+    }"#
+
+    // Test CDP Runtime.evaluate envelope unwrapping
+    let envelope = "{\"result\":{\"type\":\"string\",\"value\":${std.json.encode(probe)}}}"
+    let base = pharos_core.empty_snapshot("https://shop.example.com/")
+    let snap = parse_dom_probe_json(envelope, base)
+
+    assert(snap.final_url == "https://shop.example.com/")
+    assert(snap.redirect_count == 1)
+    assert(snap.html.contains("<h1>Shop</h1>"))
+    assert(snap.dom.total_nodes == 420)
+    assert(snap.dom.title == "Example Shop")
+    assert(snap.dom.small_tap_targets == 2)
+    assert(snap.dom.images.len() == 1)
+    assert(snap.dom.images[0].natural_width == 1600)
+    assert(snap.dom.images[0].displayed_width == 400)
+    assert(snap.dom.elements.len() == 1)
+    assert(snap.dom.elements[0].has_colors)
+    assert(snap.dom.elements[0].fg_rgb == 7829367)
+    assert(snap.dom.elements[0].bg_rgb == 16777215)
+    assert(snap.requests.len() == 2)
+    assert(snap.requests[0].is_render_blocking)
+    assert(snap.requests[1].is_third_party)
+    assert(snap.mixed_content_urls.len() == 1)
+    assert(snap.console_issues.len() == 1)
+    assert(snap.js_libraries.len() == 2)
+    assert(snap.vulnerable_libraries.contains("jQuery@3.3.1"))
+    assert(snap.trace.has_trace)
+    assert(snap.trace.lcp_ms == 1250.0)
+    assert(snap.trace.lcp_selector == "img.hero")
+}
+
+test "parse_perf_metrics_json merges CDP Performance.getMetrics and PerformanceObserver data" {
+    let cdp_metrics = r#"{
+        "result": {
+            "metrics": [
+                { "name": "NavigationStart", "value": 100.0 },
+                { "name": "FirstMeaningfulPaint", "value": 100.65 },
+                { "name": "ScriptDuration", "value": 0.25 },
+                { "name": "LayoutDuration", "value": 0.04 },
+                { "name": "RecalcStyleDuration", "value": 0.02 },
+                { "name": "TaskDuration", "value": 0.40 }
+            ]
+        }
+    }"#
+    let m1 = parse_perf_metrics_json(cdp_metrics, pharos_core.empty_trace())
+    assert(m1.has_trace)
+    assert(m1.fmp_ms > 649.0 && m1.fmp_ms < 651.0)
+    assert(m1.total_bootup_ms > 249.0 && m1.total_bootup_ms < 251.0)
+    assert(m1.main_thread_slices.len() == 3)
+
+    let observer = r#"{
+        "ttfb_ms": 95.0,
+        "fcp_ms": 300.0,
+        "lcp_ms": 1100.0,
+        "longTasks": [
+            { "startTime": 350.0, "duration": 120.0, "scriptUrl": "https://ex.com/a.js" },
+            { "startTime": 600.0, "duration": 80.0, "scriptUrl": "https://ex.com/b.js" }
+        ],
+        "layoutShifts": [
+            { "startTime": 400.0, "value": 0.03, "hadRecentInput": false, "selector": "main" },
+            { "startTime": 500.0, "value": 0.20, "hadRecentInput": true, "selector": "div" },
+            { "startTime": 700.0, "value": 0.05, "hadRecentInput": false, "selector": "footer" }
+        ]
+    }"#
+    let m2 = parse_perf_metrics_json(observer, m1)
+    assert(m2.ttfb_ms == 95.0)
+    assert(m2.fcp_ms == 300.0)
+    assert(m2.lcp_ms == 1100.0)
+    // TBT = (120-50) + (80-50) = 100.0
+    assert(m2.tbt_ms > 99.9 && m2.tbt_ms < 100.1)
+    assert(m2.max_potential_fid_ms == 120.0)
+    // CLS ignores hadRecentInput=true -> 0.03 + 0.05 = 0.08
+    assert(m2.cls > 0.079 && m2.cls < 0.081)
+    assert(m2.speed_index_ms > 600.0)
+}
+
+test "parsers handle malformed and empty JSON safely without panicking" {
+    assert(parse_ax_tree_json("").is_empty())
+    assert(parse_ax_tree_json("{not json").is_empty())
+    assert(parse_css_coverage_json("{}").is_empty())
+    assert(parse_js_coverage_json("[]").is_empty())
+    let snap = parse_dom_probe_json("not-json", pharos_core.empty_snapshot("https://a.test"))
+    assert(snap.url == "https://a.test")
+    let tr = parse_perf_metrics_json("null", pharos_core.empty_trace())
+    assert(!tr.has_trace)
+}
+
+test "parse_ax_tree_json validates scrollbar, combobox, heading, and invalid enum attributes" {
+    let payload = r#"{
+        "nodes": [
+            {
+                "nodeId": "s1",
+                "ignored": false,
+                "role": { "type": "role", "value": "scrollbar" },
+                "name": { "type": "computedString", "value": "Page scroll" },
+                "properties": [
+                    { "name": "orientation", "value": { "type": "token", "value": "diagonal" } }
+                ]
+            },
+            {
+                "nodeId": "h1",
+                "ignored": false,
+                "role": { "type": "role", "value": "heading" },
+                "name": { "type": "computedString", "value": "Title" },
+                "properties": [
+                    { "name": "level", "value": { "type": "integer", "value": 0 } }
+                ]
+            },
+            {
+                "nodeId": "cb1",
+                "ignored": false,
+                "role": { "type": "role", "value": "combobox" },
+                "name": { "type": "computedString", "value": "Search" }
+            }
+        ]
+    }"#
+    let nodes = parse_ax_tree_json(payload)
+    assert(nodes.len() == 3)
+    assert(nodes[0].missing_required_attrs.contains("aria-controls"))
+    assert(nodes[0].missing_required_attrs.contains("aria-valuenow"))
+    assert(nodes[0].invalid_attrs.len() == 1)
+    assert(nodes[1].missing_required_attrs.is_empty())
+    assert(nodes[1].invalid_attrs.len() == 1)
+    assert(nodes[2].missing_required_attrs.contains("aria-expanded"))
+}
+
+test "parse_dom_probe_json parses links, headings, formControls, and duplicateIds" {
+    let probe = r#"{
+        "url": "https://docs.example.org/guide",
+        "dom": {
+            "hasDoctype": true,
+            "duplicateIds": ["nav", "cta"],
+            "preconnectOrigins": ["https://fonts.gstatic.com"],
+            "fontFaceWithoutDisplay": 2,
+            "links": [
+                { "href": "/about", "text": "About", "rel": "noopener" },
+                { "href": "javascript:void(0)", "text": "Broken" }
+            ],
+            "headings": [
+                { "level": 1, "text": "Guide" },
+                { "level": 3, "text": "Skipped H2" }
+            ],
+            "formControls": [
+                { "tag": "input", "inputType": "email", "id": "em", "name": "email", "hasLabel": false, "preventsPaste": true }
+            ]
+        }
+    }"#
+    let snap = parse_dom_probe_json(probe, pharos_core.empty_snapshot("https://docs.example.org/guide"))
+    assert(snap.dom.has_doctype)
+    assert(snap.dom.duplicate_ids.len() == 2)
+    assert(snap.dom.preconnect_origins.len() == 1)
+    assert(snap.dom.font_face_without_display == 2)
+    assert(snap.dom.links.len() == 2)
+    assert(snap.dom.links[0].is_crawlable)
+    assert(!snap.dom.links[1].is_crawlable)
+    assert(snap.dom.headings.len() == 2)
+    assert(snap.dom.headings[1].level == 3)
+    assert(snap.dom.form_controls.len() == 1)
+    assert(!snap.dom.form_controls[0].has_label)
+    assert(snap.dom.form_controls[0].prevents_paste)
+}

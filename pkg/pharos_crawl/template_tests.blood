@@ -1,0 +1,168 @@
+namespace pharos_crawl
+
+test "normalize_url resolves relative, strips fragments, drops non-http, normalizes slash" {
+    let base = "https://Example.COM:443/blog/2026/post-1/"
+    assert(normalize_url(base, "/about/") == .Some("https://example.com/about"))
+    assert(normalize_url(base, "/about#team") == .Some("https://example.com/about"))
+    assert(normalize_url(base, "/") == .Some("https://example.com/"))
+    assert(normalize_url(base, "post-2") == .Some("https://example.com/blog/2026/post-1/post-2"))
+    assert(normalize_url(base, "../post-2") == .Some("https://example.com/blog/2026/post-2"))
+    assert(normalize_url(base, "./sub/page/") == .Some("https://example.com/blog/2026/post-1/sub/page"))
+    assert(normalize_url(base, "?page=2#top") == .Some("https://example.com/blog/2026/post-1?page=2"))
+    assert(normalize_url(base, "//cdn.example.com/img/") == .Some("https://cdn.example.com/img"))
+    assert(normalize_url(base, "http://example.com:80/foo/") == .Some("http://example.com/foo"))
+    assert(normalize_url(base, "https://example.com:8443/api/") == .Some("https://example.com:8443/api"))
+
+    assert(normalize_url(base, "#section") is .None)
+    assert(normalize_url(base, "   ") is .None)
+    assert(normalize_url(base, "mailto:hi@example.com") is .None)
+    assert(normalize_url(base, "MAILTO:hi@example.com") is .None)
+    assert(normalize_url(base, "tel:+123456789") is .None)
+    assert(normalize_url(base, "javascript:void(0)") is .None)
+    assert(normalize_url(base, "data:text/html,hi") is .None)
+}
+
+test "same_origin checks scheme, host, and effective port" {
+    assert(same_origin("https://example.com/a", "https://EXAMPLE.com:443/b"))
+    assert(same_origin("http://example.com:80/a", "http://example.com/b"))
+    assert(!same_origin("http://example.com/a", "https://example.com/a"))
+    assert(!same_origin("https://www.example.com/a", "https://example.com/a"))
+    assert(!same_origin("https://example.com:8443/a", "https://example.com/a"))
+    assert(!same_origin("not-a-url", "https://example.com/a"))
+}
+
+test "url_template_pattern classifies ids, uuids, hashes, dates, slugs, and static routes" {
+    assert(url_template_pattern("https://example.com/") == "/")
+    assert(url_template_pattern("https://example.com/about") == "/about")
+    assert(url_template_pattern("https://example.com/pricing/") == "/pricing")
+    assert(url_template_pattern("https://example.com/contact") == "/contact")
+    assert(url_template_pattern("https://example.com/about-us") == "/about-us")
+
+    assert(url_template_pattern("https://example.com/products/12345") == "/products/:id")
+    assert(url_template_pattern("https://example.com/products/12345/reviews") == "/products/:id/reviews")
+    assert(url_template_pattern("https://example.com/users/550e8400-e29b-41d4-a716-446655440000/profile") == "/users/:uuid/profile")
+    assert(url_template_pattern("https://example.com/commits/a1b2c3d4e5f6") == "/commits/:hash")
+    assert(url_template_pattern("https://example.com/commits/deadbeef") == "/commits/:hash")
+    assert(url_template_pattern("https://example.com/news/2026-12-28/launch-day") == "/news/:date/:slug")
+    assert(url_template_pattern("https://example.com/blog/my-post-title") == "/blog/:slug")
+    assert(url_template_pattern("https://example.com/blog/post2?utm_source=x") == "/blog/:slug")
+}
+
+test "cluster_urls groups by pattern and picks shortest clean representative" {
+    let urls: Vec<str> = [
+        "https://example.com/blog/my-very-long-article-title?ref=home"
+        "https://example.com/blog/short-post"
+        "https://example.com/blog/another-post-here"
+        "https://example.com/about"
+        "https://example.com/products/999999"
+        "https://example.com/products/42"
+        "https://example.com/products/42"
+    ]
+    let clusters = cluster_urls(urls)
+    assert(clusters.len() == 3)
+
+    assert(clusters[0].pattern == "/blog/:slug")
+    assert(clusters[0].representative_url == "https://example.com/blog/short-post")
+    assert(clusters[0].urls.len() == 3)
+
+    assert(clusters[1].pattern == "/about")
+    assert(clusters[1].representative_url == "https://example.com/about")
+    assert(clusters[1].urls.len() == 1)
+
+    assert(clusters[2].pattern == "/products/:id")
+    assert(clusters[2].representative_url == "https://example.com/products/42")
+    assert(clusters[2].urls.len() == 2)
+}
+
+test "parse_sitemap_urls extracts loc entries with whitespace, CDATA, entities, and cap" {
+    let xml = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <url><loc>  https://example.com/  </loc></url>
+      <url><loc><![CDATA[ https://example.com/blog/hello-world ]]></loc></url>
+      <url><LOC>https://example.com/search?a=1&amp;b=2</LOC></url>
+      <url><loc>https://example.com/</loc></url>
+      <url><loc>https://example.com/extra</loc></url>
+    </urlset>
+    """
+    let urls = parse_sitemap_urls(xml, 3)
+    assert(urls.len() == 3)
+    assert(urls[0] == "https://example.com/")
+    assert(urls[1] == "https://example.com/blog/hello-world")
+    assert(urls[2] == "https://example.com/search?a=1&b=2")
+
+    assert(parse_sitemap_urls(xml, 0).len() == 0)
+}
+
+test "parse_robots_txt and is_path_allowed enforce RFC 9309 precedence and wildcards" {
+    let robots = """
+    # Site rules
+    User-agent: *
+    Disallow: /admin/
+    Allow: /admin/public/
+    Disallow: /*.pdf$
+
+    User-agent: Pharos
+    Disallow: /private/
+    Allow: /private/ok
+
+    Sitemap: https://example.com/sitemap.xml
+    Sitemap: https://example.com/sitemap-blog.xml
+    """
+    let generic = parse_robots_txt(robots, "Googlebot")
+    assert(generic.valid)
+    assert(generic.sitemaps.len() == 2)
+    assert(generic.sitemaps[0] == "https://example.com/sitemap.xml")
+    assert(is_path_allowed(generic, "/"))
+    assert(!is_path_allowed(generic, "/admin/settings"))
+    assert(is_path_allowed(generic, "/admin/public/doc"))
+    assert(!is_path_allowed(generic, "/files/report.pdf"))
+    assert(is_path_allowed(generic, "/files/report.pdf.html"))
+
+    let pharos = parse_robots_txt(robots, "Pharos/0.1")
+    assert(pharos.valid)
+    assert(is_path_allowed(pharos, "/admin/settings"))
+    assert(!is_path_allowed(pharos, "/private/secret"))
+    assert(is_path_allowed(pharos, "/private/ok"))
+
+    let invalid_robots = "<html><body>404 Not Found</body></html>"
+    let bad = parse_robots_txt(invalid_robots, "Pharos/0.1")
+    assert(!bad.valid)
+
+    // Specific agent with empty Disallow overrides wildcard Disallow: /
+    let override_robots = "User-agent: *\nDisallow: /\n\nUser-agent: Pharos\nDisallow:\n"
+    let over_generic = parse_robots_txt(override_robots, "OtherBot")
+    assert(!is_path_allowed(over_generic, "/anything"))
+    let over_pharos = parse_robots_txt(override_robots, "Pharos/0.1")
+    assert(is_path_allowed(over_pharos, "/anything"))
+}
+
+test "extract_internal_links scans anchor hrefs, skips scripts/styles/external/assets" {
+    let html = """
+    <!doctype html>
+    <html>
+      <head>
+        <link rel="stylesheet" href="/assets/app.css">
+        <script>const x = '<a href="/fake-in-script">no</a>';</script>
+        <style>/* <a href="/fake-in-style">no</a> */</style>
+      </head>
+      <body>
+        <!-- <a href="/fake-in-comment">no</a> -->
+        <a href="/about/">About</a>
+        <a HREF='/pricing#pro'>Pricing</a>
+        <a href=contact>Contact</a>
+        <a href="https://example.com/about">About Duplicate</a>
+        <a href="https://external.org/other">External</a>
+        <a href="mailto:test@example.com">Mail</a>
+        <a href="javascript:void(0)">JS</a>
+        <a href="/search?a=1&amp;b=2">Search</a>
+      </body>
+    </html>
+    """
+    let links = extract_internal_links(html, "https://example.com/index.html")
+    assert(links.len() == 4)
+    assert(links[0] == "https://example.com/about")
+    assert(links[1] == "https://example.com/pricing")
+    assert(links[2] == "https://example.com/contact")
+    assert(links[3] == "https://example.com/search?a=1&b=2")
+}

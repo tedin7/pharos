@@ -1,0 +1,530 @@
+namespace pharos_core
+
+// Explicit form factor enum (replaces coupled desktop/mobile booleans)
+@derive(Copy, Eq)
+pub enum FormFactor {
+    Mobile
+    Desktop
+}
+
+// Explicit throttling mode enum
+@derive(Copy, Eq)
+pub enum ThrottlingMode {
+    Simulated
+    DevTools
+    Provided
+}
+
+// Explicit Lighthouse audit score display mode
+@derive(Copy, Eq)
+pub enum ScoreDisplayMode {
+    Binary
+    Numeric
+    Informative
+    NotApplicable
+    Manual
+    Error
+}
+
+// Explicit Lighthouse category identifier
+@derive(Copy, Eq)
+pub enum CategoryId {
+    Performance
+    Accessibility
+    BestPractices
+    Seo
+}
+
+// Explicit audit outcome (eliminates coupled passed/na/error booleans)
+pub enum AuditOutcome {
+    Scored { score: f64 }
+    Informative
+    NotApplicable
+    Error { message: str }
+}
+
+pub struct HeaderEntry {
+    pub name: str
+    pub value: str
+}
+
+pub struct NetworkRequest {
+    pub url: str
+    pub resource_type: str
+    pub mime_type: str
+    pub status_code: u64
+    pub protocol: str
+    pub start_ms: f64
+    pub response_start_ms: f64
+    pub end_ms: f64
+    pub transfer_bytes: u64
+    pub decoded_bytes: u64
+    pub is_render_blocking: bool
+    pub is_third_party: bool
+    pub is_https: bool
+    pub cache_max_age_sec: i64
+    pub content_encoding: str
+    pub initiator_url: str
+    pub priority: str
+    pub request_id: str = ""
+    pub connection_id: str = ""
+    pub connection_reused: bool = false
+    pub send_start_ms: f64 = 0.0
+    pub receive_headers_ms: f64 = 0.0
+    pub dns_start_ms: f64 = -1.0
+    pub dns_end_ms: f64 = -1.0
+    pub connect_start_ms: f64 = -1.0
+    pub connect_end_ms: f64 = -1.0
+    pub ssl_start_ms: f64 = -1.0
+    pub ssl_end_ms: f64 = -1.0
+    pub initiator_type: str = ""
+    pub redirect_source_url: str = ""
+    pub frame_id: str = ""
+    pub is_main_frame: bool = true
+    pub finished: bool = true
+}
+
+pub struct LongTask {
+    pub start_ms: f64
+    pub duration_ms: f64
+    pub script_url: str
+    pub did_layout: bool = false
+    pub did_parse: bool = false
+    pub did_paint: bool = false
+    pub did_eval_script: bool = false
+    pub child_urls: Vec<str> = []
+}
+
+pub struct LayoutShiftEntry {
+    pub start_ms: f64
+    pub value: f64
+    pub had_recent_input: bool
+    pub selector: str
+}
+
+pub struct MainThreadSlice {
+    pub category: str
+    pub duration_ms: f64
+}
+
+pub struct TraceMetrics {
+    pub has_trace: bool
+    pub nav_start_ms: f64
+    pub ttfb_ms: f64
+    pub fcp_ms: f64
+    pub lcp_ms: f64
+    pub lcp_selector: str
+    pub lcp_url: str
+    pub fmp_ms: f64
+    pub tbt_ms: f64
+    pub tti_ms: f64
+    pub max_potential_fid_ms: f64
+    pub speed_index_ms: f64
+    pub cls: f64
+    pub inp_ms: f64
+    pub long_tasks: Vec<LongTask>
+    pub layout_shifts: Vec<LayoutShiftEntry>
+    pub main_thread_slices: Vec<MainThreadSlice>
+    pub total_bootup_ms: f64
+}
+
+pub struct ImageInfo {
+    pub src: str
+    pub alt: str
+    pub has_alt: bool
+    pub has_width: bool
+    pub has_height: bool
+    pub width_attr: u64
+    pub height_attr: u64
+    pub natural_width: u64
+    pub natural_height: u64
+    pub displayed_width: u64
+    pub displayed_height: u64
+    pub loading: str
+    pub fetch_priority: str
+    pub is_offscreen: bool
+    pub format: str
+    pub transfer_bytes: u64
+}
+
+pub struct LinkInfo {
+    pub href: str
+    pub text: str
+    pub aria_label: str
+    pub rel: str
+    pub is_crawlable: bool
+    pub target: str
+}
+
+pub struct HeadingInfo {
+    pub level: u64
+    pub text: str
+}
+
+pub struct FormControlInfo {
+    pub tag: str
+    pub input_type: str
+    pub id: str
+    pub name: str
+    pub has_label: bool
+    pub aria_label: str
+    pub alt: str
+    pub prevents_paste: bool
+}
+
+pub struct ElementCheckInfo {
+    pub tag: str
+    pub id: str
+    pub role: str
+    pub name: str
+    pub aria_hidden: bool
+    pub focusable: bool
+    pub tabindex: i64
+    pub has_tabindex: bool
+    pub fg_rgb: u64
+    pub bg_rgb: u64
+    pub has_colors: bool
+    pub font_size_px: f64
+    pub is_bold: bool
+    pub width_px: f64
+    pub height_px: f64
+    pub attrs: Vec<HeaderEntry>
+}
+
+pub struct DomSummary {
+    pub total_nodes: u64
+    pub max_depth: u64
+    pub max_children: u64
+    pub has_doctype: bool
+    pub charset: str
+    pub html_lang: str
+    pub html_xml_lang: str
+    pub title: str
+    pub meta_description: str
+    pub meta_robots: str
+    pub meta_viewport: str
+    pub has_meta_refresh: bool
+    pub canonical_url: str
+    pub hreflang_entries: Vec<HeaderEntry>
+    pub og_tags: Vec<HeaderEntry>
+    pub json_ld_blocks: Vec<str>
+    pub has_main_landmark: bool
+    pub has_skip_link: bool
+    pub body_aria_hidden: bool
+    pub duplicate_ids: Vec<str>
+    pub images: Vec<ImageInfo>
+    pub links: Vec<LinkInfo>
+    pub headings: Vec<HeadingInfo>
+    pub form_controls: Vec<FormControlInfo>
+    pub elements: Vec<ElementCheckInfo>
+    pub preconnect_origins: Vec<str>
+    pub font_face_without_display: u64
+    pub small_text_pct: f64
+    pub small_tap_targets: u64
+    pub unminified_inline_css_bytes: u64
+    pub unminified_inline_js_bytes: u64
+}
+
+pub struct AxNode {
+    pub node_id: str
+    pub role: str
+    pub name: str
+    pub ignored: bool
+    pub focusable: bool
+    pub parent_role: str
+    pub child_roles: Vec<str>
+    pub invalid_attrs: Vec<str>
+    pub missing_required_attrs: Vec<str>
+    pub deprecated_role: bool
+}
+
+pub struct ConsoleIssue {
+    pub source: str
+    pub level: str
+    pub text: str
+    pub url: str
+}
+
+pub struct CoverageEntry {
+    pub url: str
+    pub kind: str
+    pub total_bytes: u64
+    pub unused_bytes: u64
+}
+
+pub struct CoverageSummary {
+    pub css_total_bytes: u64
+    pub css_unused_bytes: u64
+    pub js_total_bytes: u64
+    pub js_unused_bytes: u64
+    pub entries: Vec<CoverageEntry>
+}
+
+pub struct PageSnapshot {
+    pub url: str
+    pub final_url: str
+    pub status_code: u64
+    pub form_factor: FormFactor
+    pub throttling: ThrottlingMode
+    pub fetch_time_iso: str
+    pub headers: Vec<HeaderEntry>
+    pub html: str
+    pub requests: Vec<NetworkRequest>
+    pub trace: TraceMetrics
+    pub dom: DomSummary
+    pub ax_nodes: Vec<AxNode>
+    pub console_issues: Vec<ConsoleIssue>
+    pub deprecations: Vec<str>
+    pub inspector_issues: Vec<str>
+    pub coverage: CoverageSummary
+    pub robots_txt_valid: bool
+    pub has_robots_txt: bool
+    pub sitemap_valid: bool
+    pub has_valid_source_maps: bool
+    pub is_https: bool
+    pub redirects_http_to_https: bool
+    pub redirect_count: u64
+    pub mixed_content_urls: Vec<str>
+    pub third_party_cookies: u64
+    pub geolocation_on_start: bool
+    pub notification_on_start: bool
+    pub js_libraries: Vec<str>
+    pub vulnerable_libraries: Vec<str>
+}
+
+pub struct AuditFinding {
+    pub label: str
+    pub detail: str
+    pub value: str
+}
+
+pub struct AuditResult {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub category: CategoryId
+    pub weight: u64
+    pub display_mode: ScoreDisplayMode
+    pub outcome: AuditOutcome
+    pub numeric_value: f64
+    pub numeric_unit: str
+    pub display_value: str
+    pub findings: Vec<AuditFinding>
+}
+
+pub struct CategoryScore {
+    pub id: CategoryId
+    pub title: str
+    pub score: f64
+    pub passed: u64
+    pub failed: u64
+    pub warnings: u64
+    pub not_applicable: u64
+}
+
+pub struct AuditReport {
+    pub pharos_version: str
+    pub lighthouse_compat_version: str
+    pub requested_url: str
+    pub final_url: str
+    pub fetch_time_iso: str
+    pub form_factor: FormFactor
+    pub categories: Vec<CategoryScore>
+    pub audits: Vec<AuditResult>
+    pub elapsed_ms: f64
+}
+
+@derive(Copy)
+pub struct AuditConfig {
+    pub form_factor: FormFactor
+    pub throttling: ThrottlingMode
+    pub include_perf: bool
+    pub include_a11y: bool
+    pub include_bp: bool
+    pub include_seo: bool
+}
+
+@derive(Copy)
+pub struct ScoreDelta {
+    pub category: CategoryId
+    pub baseline_score: f64
+    pub current_score: f64
+    pub delta: f64
+}
+
+pub struct AuditDiffItem {
+    pub audit_id: str
+    pub title: str
+    pub baseline_score: f64
+    pub current_score: f64
+    pub baseline_display: str
+    pub current_display: str
+}
+
+pub struct RegressionReport {
+    pub baseline_url: str
+    pub current_url: str
+    pub category_deltas: Vec<ScoreDelta>
+    pub regressions: Vec<AuditDiffItem>
+    pub improvements: Vec<AuditDiffItem>
+}
+
+pub fn default_config() -> AuditConfig {
+    AuditConfig {
+        form_factor: .Mobile
+        throttling: .Simulated
+        include_perf: true
+        include_a11y: true
+        include_bp: true
+        include_seo: true
+    }
+}
+
+pub fn empty_trace() -> TraceMetrics {
+    TraceMetrics {
+        has_trace: false
+        nav_start_ms: 0.0
+        ttfb_ms: 0.0
+        fcp_ms: 0.0
+        lcp_ms: 0.0
+        lcp_selector: ""
+        lcp_url: ""
+        fmp_ms: 0.0
+        tbt_ms: 0.0
+        tti_ms: 0.0
+        max_potential_fid_ms: 0.0
+        speed_index_ms: 0.0
+        cls: 0.0
+        inp_ms: 0.0
+        long_tasks: []
+        layout_shifts: []
+        main_thread_slices: []
+        total_bootup_ms: 0.0
+    }
+}
+
+pub fn empty_dom() -> DomSummary {
+    DomSummary {
+        total_nodes: 0
+        max_depth: 0
+        max_children: 0
+        has_doctype: false
+        charset: ""
+        html_lang: ""
+        html_xml_lang: ""
+        title: ""
+        meta_description: ""
+        meta_robots: ""
+        meta_viewport: ""
+        has_meta_refresh: false
+        canonical_url: ""
+        hreflang_entries: []
+        og_tags: []
+        json_ld_blocks: []
+        has_main_landmark: false
+        has_skip_link: false
+        body_aria_hidden: false
+        duplicate_ids: []
+        images: []
+        links: []
+        headings: []
+        form_controls: []
+        elements: []
+        preconnect_origins: []
+        font_face_without_display: 0
+        small_text_pct: 0.0
+        small_tap_targets: 0
+        unminified_inline_css_bytes: 0
+        unminified_inline_js_bytes: 0
+    }
+}
+
+pub fn empty_coverage() -> CoverageSummary {
+    CoverageSummary {
+        css_total_bytes: 0
+        css_unused_bytes: 0
+        js_total_bytes: 0
+        js_unused_bytes: 0
+        entries: []
+    }
+}
+
+pub fn empty_snapshot(url: str) -> PageSnapshot {
+    let https = url.starts_with("https://")
+    PageSnapshot {
+        url: url.clone()
+        final_url: url.clone()
+        status_code: 200
+        form_factor: .Mobile
+        throttling: .Simulated
+        fetch_time_iso: "2026-12-28T00:00:00Z"
+        headers: []
+        html: ""
+        requests: []
+        trace: empty_trace()
+        dom: empty_dom()
+        ax_nodes: []
+        console_issues: []
+        deprecations: []
+        inspector_issues: []
+        coverage: empty_coverage()
+        robots_txt_valid: true
+        has_robots_txt: false
+        sitemap_valid: true
+        has_valid_source_maps: true
+        is_https: https
+        redirects_http_to_https: https
+        redirect_count: 0
+        mixed_content_urls: []
+        third_party_cookies: 0
+        geolocation_on_start: false
+        notification_on_start: false
+        js_libraries: []
+        vulnerable_libraries: []
+    }
+}
+
+pub fn category_id_str(c: CategoryId) -> str {
+    match c {
+        .Performance => "performance"
+        .Accessibility => "accessibility"
+        .BestPractices => "best-practices"
+        .Seo => "seo"
+    }
+}
+
+pub fn category_title(c: CategoryId) -> str {
+    match c {
+        .Performance => "Performance"
+        .Accessibility => "Accessibility"
+        .BestPractices => "Best Practices"
+        .Seo => "SEO"
+    }
+}
+
+pub fn display_mode_str(m: ScoreDisplayMode) -> str {
+    match m {
+        .Binary => "binary"
+        .Numeric => "numeric"
+        .Informative => "informative"
+        .NotApplicable => "notApplicable"
+        .Manual => "manual"
+        .Error => "error"
+    }
+}
+
+pub fn outcome_score(o: AuditOutcome) -> Option<f64> {
+    match o {
+        .Scored { score } => .Some(score)
+        .Informative => .None
+        .NotApplicable => .None
+        .Error { .. } => .None
+    }
+}
+
+pub fn form_factor_str(f: FormFactor) -> str {
+    match f {
+        .Mobile => "mobile"
+        .Desktop => "desktop"
+    }
+}

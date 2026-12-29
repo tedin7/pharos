@@ -1,0 +1,930 @@
+namespace pharos_core
+
+// ---------------------------------------------------------------------------
+// Google Lighthouse 13.9.1 Lantern Metrics Engine (Apache 2.0)
+// Ports: Metric.js, FirstContentfulPaint.js, LargestContentfulPaint.js,
+//        Interactive.js, TotalBlockingTime.js, TBTUtils.js,
+//        MaxPotentialFID.js, SpeedIndex.js
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct LanternParams {
+    pub rtt_ms: f64
+    pub throughput_bps: f64
+    pub cpu_slowdown: f64
+}
+
+pub fn lantern_params(form_factor: FormFactor) -> LanternParams {
+    match form_factor {
+        // Official Lighthouse v12/13 Slow 4G Mobile (Moto G Power)
+        .Mobile => LanternParams {
+            rtt_ms: LANTERN_MOBILE_RTT_MS
+            throughput_bps: LANTERN_MOBILE_THROUGHPUT_BPS
+            cpu_slowdown: LANTERN_MOBILE_CPU_SLOWDOWN
+        }
+        // Official Lighthouse v12/13 Desktop
+        .Desktop => LanternParams {
+            rtt_ms: LANTERN_DESKTOP_RTT_MS
+            throughput_bps: LANTERN_DESKTOP_THROUGHPUT_BPS
+            cpu_slowdown: LANTERN_DESKTOP_CPU_SLOWDOWN
+        }
+    }
+}
+
+priv const LANTERN_BLOCKING_TIME_THRESHOLD_MS: f64 = 50.0
+priv const LANTERN_CRITICAL_LONG_TASK_MS: f64 = 20.0
+priv const LANTERN_TTI_QUIET_WINDOW_MS: f64 = 5000.0
+
+@derive(Copy, Eq)
+priv enum PaintNodeFilter {
+    OptFcp
+    PessFcp
+    NotLowPriorityImage
+    AllNodes
+}
+
+@derive(Copy)
+priv struct SimCpuEvent {
+    start: f64
+    end: f64
+    duration: f64
+}
+
+priv struct RbNodeData {
+    definitely_not_rb_urls: Set<str>
+    rb_cpu_ids: Set<u64>
+}
+
+priv fn scale_main_thread_slices(slices: Vec<MainThreadSlice>, cpu_slowdown: f64) -> Vec<MainThreadSlice> {
+    let out: Vec<MainThreadSlice> = []
+    for i in 0..slices.len() {
+        let s = slices[i]
+        out.push(MainThreadSlice {
+            category: s.category.clone()
+            duration_ms: s.duration_ms * cpu_slowdown
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Exact TBTUtils.js (calculateTbtImpactForEvent & calculateSumOfBlockingTime)
+// ---------------------------------------------------------------------------
+
+pub fn lantern_tbt_impact_for_event(
+    start_ms: f64,
+    end_ms: f64,
+    duration_ms: f64,
+    window_start_ms: f64,
+    window_end_ms: f64,
+) -> f64 {
+    let threshold = LANTERN_BLOCKING_TIME_THRESHOLD_MS
+    if duration_ms < threshold {
+        return 0.0
+    }
+    if end_ms < window_start_ms {
+        return 0.0
+    }
+    if start_ms > window_end_ms {
+        return 0.0
+    }
+    let clipped_start = std.f64.max(start_ms, window_start_ms)
+    let clipped_end = std.f64.min(end_ms, window_end_ms)
+    let clipped_dur = clipped_end - clipped_start
+    if clipped_dur < threshold {
+        return 0.0
+    }
+    clipped_dur - threshold
+}
+
+priv fn sum_blocking_time(events: Vec<SimCpuEvent>, start_ms: f64, end_ms: f64) -> f64 {
+    if end_ms <= start_ms {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    for i in 0..events.len() {
+        let ev = events[i]
+        sum = sum + lantern_tbt_impact_for_event(ev.start, ev.end, ev.duration, start_ms, end_ms)
+    }
+    sum
+}
+
+priv fn extract_cpu_events(
+    graph: LanternGraph,
+    sim: LanternSimResult,
+    min_duration_ms: f64,
+) -> Vec<SimCpuEvent> {
+    let out: Vec<SimCpuEvent> = []
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].kind != .Cpu {
+            continue
+        }
+        let t = sim.node_timings[i]
+        if !t.included || t.duration < min_duration_ms {
+            continue
+        }
+        out.push(SimCpuEvent {
+            start: t.start_time
+            end: t.end_time
+            duration: t.duration
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// FirstContentfulPaint.js + LargestContentfulPaint.js graph builders
+// ---------------------------------------------------------------------------
+
+priv fn is_main_frame_node(node: LanternGraphNode, main_frame_id: str) -> bool {
+    if !node.is_main_frame {
+        return false
+    }
+    if main_frame_id.is_empty() || node.frame_id.is_empty() {
+        return true
+    }
+    node.frame_id == main_frame_id
+}
+
+priv fn is_not_low_priority_image_node(node: LanternGraphNode) -> bool {
+    if node.kind != .Network {
+        return true
+    }
+    let is_img = lantern_eq_ci(node.resource_type, "image")
+    let is_low = lantern_is_low_prio(node.priority)
+    !is_img || !is_low
+}
+
+priv fn node_initiated_by_script(graph: LanternGraph, node_id: u64) -> bool {
+    let node = graph.nodes[node_id]
+    if lantern_eq_ci(node.initiator_type, "script") {
+        return true
+    }
+    if !node.initiator_url.is_empty() {
+        for i in 0..graph.network_node_count {
+            if lantern_urls_equal_no_hash(graph.nodes[i].url, node.initiator_url) {
+                if lantern_eq_ci(graph.nodes[i].resource_type, "script") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn treat_node_as_rb(
+    graph: LanternGraph,
+    node_id: u64,
+    filter: PaintNodeFilter,
+    main_frame_id: str,
+    has_obs_fcp: bool,
+) -> bool {
+    let node = graph.nodes[node_id]
+    match filter {
+        .OptFcp => {
+            is_main_frame_node(node, main_frame_id)
+                && lantern_node_has_render_blocking_priority(node, false)
+                && !node_initiated_by_script(graph, node_id)
+        }
+        .PessFcp => {
+            is_main_frame_node(node, main_frame_id)
+                && lantern_node_has_render_blocking_priority(node, has_obs_fcp)
+        }
+        .NotLowPriorityImage => is_not_low_priority_image_node(node)
+        .AllNodes => true
+    }
+}
+
+// Exact FirstContentfulPaint.getRenderBlockingNodeData
+priv fn get_render_blocking_node_data(
+    graph: LanternGraph,
+    cutoff_ms: f64,
+    filter: PaintNodeFilter,
+    main_frame_id: str,
+    has_obs_fcp: bool,
+    include_all_layout_cpu: bool,
+) -> RbNodeData {
+    let n = graph.nodes.len()
+    let script_url_to_earliest_cpu: Map<str, u64> = Map.new()
+    let pre_cutoff_cpus: Vec<u64> = []
+    let pre_cutoff_cpu_set: Set<u64> = Set.new()
+
+    for i in 0..n {
+        if graph.nodes[i].kind != .Cpu || graph.nodes[i].pruned {
+            continue
+        }
+        let st = graph.nodes[i].start_time_ms
+        if st <= cutoff_ms {
+            pre_cutoff_cpus.push(i)
+            let _ = pre_cutoff_cpu_set.insert(i)
+        }
+        let eval_urls = lantern_cpu_eval_script_urls(graph.nodes[i])
+        for k in 0..eval_urls.len() {
+            let u = eval_urls[k].clone()
+            if script_url_to_earliest_cpu.lookup(u) is .Some(existing_id) {
+                if st < graph.nodes[existing_id].start_time_ms {
+                    script_url_to_earliest_cpu.insert(u.clone(), i)
+                }
+            } else {
+                script_url_to_earliest_cpu.insert(u.clone(), i)
+            }
+        }
+    }
+
+    // Sort pre_cutoff_cpus by start_time_ms ascending
+    for i in 1..pre_cutoff_cpus.len() {
+        let key = pre_cutoff_cpus[i]
+        let key_t = graph.nodes[key].start_time_ms
+        let j = i
+        while j > 0 && graph.nodes[pre_cutoff_cpus[j - 1]].start_time_ms > key_t {
+            pre_cutoff_cpus[j] = pre_cutoff_cpus[j - 1]
+            j -= 1
+        }
+        pre_cutoff_cpus[j] = key
+    }
+
+    let possibly_rb_script_urls: Vec<str> = []
+    let possibly_rb_seen: Set<str> = Set.new()
+    for i in 0..graph.network_node_count {
+        let node = graph.nodes[i]
+        if node.pruned || !lantern_eq_ci(node.resource_type, "script") {
+            continue
+        }
+        if node.end_time_ms <= cutoff_ms && treat_node_as_rb(graph, i, filter, main_frame_id, has_obs_fcp) {
+            let u = node.url.clone()
+            if !u.is_empty() && !possibly_rb_seen.contains(u) {
+                let _ = possibly_rb_seen.insert(u.clone())
+                possibly_rb_script_urls.push(u.clone())
+            }
+        }
+    }
+
+    let definitely_not_rb_urls: Set<str> = Set.new()
+    let rb_cpu_ids: Set<u64> = Set.new()
+
+    for i in 0..possibly_rb_script_urls.len() {
+        let u = possibly_rb_script_urls[i].clone()
+        if script_url_to_earliest_cpu.lookup(u) is .Some(cpu_id) {
+            if pre_cutoff_cpu_set.contains(cpu_id) {
+                let _ = rb_cpu_ids.insert(cpu_id)
+            } else {
+                let _ = definitely_not_rb_urls.insert(u.clone())
+            }
+        }
+    }
+
+    // Always include first Layout, first Paint, and first ParseHTML before cutoff
+    let found_layout = false
+    let found_paint = false
+    let found_parse = false
+    for i in 0..pre_cutoff_cpus.len() {
+        let cid = pre_cutoff_cpus[i]
+        if !found_layout && graph.nodes[cid].did_layout {
+            found_layout = true
+            let _ = rb_cpu_ids.insert(cid)
+        }
+        if !found_paint && graph.nodes[cid].did_paint {
+            found_paint = true
+            let _ = rb_cpu_ids.insert(cid)
+        }
+        if !found_parse && graph.nodes[cid].did_parse {
+            found_parse = true
+            let _ = rb_cpu_ids.insert(cid)
+        }
+        if include_all_layout_cpu && graph.nodes[cid].did_layout {
+            let _ = rb_cpu_ids.insert(cid)
+        }
+    }
+
+    RbNodeData {
+        definitely_not_rb_urls: definitely_not_rb_urls
+        rb_cpu_ids: rb_cpu_ids
+    }
+}
+
+// Exact FirstContentfulPaint.getFirstPaintBasedGraph
+priv fn get_first_paint_based_mask(
+    graph: LanternGraph,
+    cutoff_ms: f64,
+    filter: PaintNodeFilter,
+    main_frame_id: str,
+    has_obs_fcp: bool,
+    include_all_layout_cpu: bool,
+) -> Vec<bool> {
+    let rb_data = get_render_blocking_node_data(
+        graph,
+        cutoff_ms,
+        filter,
+        main_frame_id,
+        has_obs_fcp,
+        include_all_layout_cpu,
+    )
+    let n = graph.nodes.len()
+    let mask: Vec<bool> = []
+    for i in 0..n {
+        if graph.nodes[i].pruned {
+            mask.push(false)
+            continue
+        }
+        if graph.nodes[i].kind == .Network {
+            let ended_after = graph.nodes[i].end_time_ms > cutoff_ms || graph.nodes[i].start_time_ms > cutoff_ms
+            if ended_after && !graph.nodes[i].is_main_document {
+                mask.push(false)
+            } else if rb_data.definitely_not_rb_urls.contains(graph.nodes[i].url) {
+                mask.push(false)
+            } else {
+                mask.push(treat_node_as_rb(graph, i, filter, main_frame_id, has_obs_fcp))
+            }
+        } else {
+            mask.push(rb_data.rb_cpu_ids.contains(i))
+        }
+    }
+    mask[graph.main_doc_id] = true
+    mask
+}
+
+// Exact LargestContentfulPaint.findLcpNode
+priv fn find_lcp_node(graph: LanternGraph, lcp_url: str, lcp_cutoff_ms: f64) -> Option<u64> {
+    if lcp_url.is_empty() {
+        return .None
+    }
+    let norm_lcp = lantern_strip_url_hash(lcp_url)
+    let best_id: i64 = -1
+    let best_end: f64 = std.f64.INFINITY
+    for i in 0..graph.network_node_count {
+        let node = graph.nodes[i]
+        if node.pruned || node.has_redirect_dest || !node.finished {
+            continue
+        }
+        if node.end_time_ms < 0.0 || node.start_time_ms > lcp_cutoff_ms {
+            continue
+        }
+        if !node.resource_type.is_empty()
+            && !lantern_eq_ci(node.resource_type, "image")
+            && !lantern_eq_ci(node.resource_type, "media")
+        {
+            continue
+        }
+        let matches = node.url == lcp_url
+            || lantern_strip_url_hash(node.url) == norm_lcp
+            || (!node.redirect_source_url.is_empty()
+                && (node.redirect_source_url == lcp_url || lantern_strip_url_hash(node.redirect_source_url) == norm_lcp))
+        if matches && node.end_time_ms < best_end {
+            best_end = node.end_time_ms
+            best_id = i.to_i64()
+        }
+    }
+    if best_id >= 0 {
+        .Some(best_id.to_u64())
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interactive.js (TTI with 5000ms quiet window & last long task)
+// ---------------------------------------------------------------------------
+
+priv fn build_optimistic_tti_mask(graph: LanternGraph) -> Vec<bool> {
+    let n = graph.nodes.len()
+    let mask: Vec<bool> = []
+    for i in 0..n {
+        let node = graph.nodes[i]
+        if node.pruned {
+            mask.push(false)
+        } else if node.kind == .Cpu {
+            mask.push(node.duration_ms > LANTERN_CRITICAL_LONG_TASK_MS)
+        } else {
+            let is_img = lantern_eq_ci(node.resource_type, "image")
+            let is_js = lantern_eq_ci(node.resource_type, "script")
+            let keep = !is_img && (is_js || lantern_is_high_or_very_high_prio(node.priority) || node.is_main_document)
+            mask.push(keep)
+        }
+    }
+    mask[graph.main_doc_id] = true
+    mask
+}
+
+// Exact Interactive.js: getEstimateFromSimulation = Math.max(minimumTime, lastLongTaskEndTime)
+priv fn compute_tti_from_sim(
+    graph: LanternGraph,
+    sim: LanternSimResult,
+    min_floor_ms: f64,
+) -> f64 {
+    let last_task_end: f64 = 0.0
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].kind != .Cpu {
+            continue
+        }
+        let t = sim.node_timings[i]
+        if t.included && t.duration > LANTERN_BLOCKING_TIME_THRESHOLD_MS {
+            if t.end_time > last_task_end {
+                last_task_end = t.end_time
+            }
+        }
+    }
+    std.f64.max(min_floor_ms, last_task_end)
+}
+
+// ---------------------------------------------------------------------------
+// MaxPotentialFID.js & SpeedIndex.js
+// ---------------------------------------------------------------------------
+
+priv fn compute_max_potential_fid_after(
+    graph: LanternGraph,
+    sim: LanternSimResult,
+    fcp_ms: f64,
+) -> f64 {
+    let max_dur: f64 = 16.0
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].kind != .Cpu {
+            continue
+        }
+        let t = sim.node_timings[i]
+        if t.included && t.end_time > fcp_ms && t.duration > max_dur {
+            max_dur = t.duration
+        }
+    }
+    max_dur
+}
+
+// Exact SpeedIndex.computeLayoutBasedSpeedIndex
+priv fn compute_layout_based_speed_index(
+    graph: LanternGraph,
+    sim: LanternSimResult,
+    fcp_ms: f64,
+) -> f64 {
+    let total_weighted: f64 = 0.0
+    let total_weight: f64 = 0.0
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].kind != .Cpu || !graph.nodes[i].did_layout {
+            continue
+        }
+        let t = sim.node_timings[i]
+        if !t.included {
+            continue
+        }
+        let dur = t.end_time - t.start_time
+        let weight = if dur > 1.0 { std.f64.max(lantern_log2(dur), 0.0) } else { 0.0 }
+        if weight > 0.0 {
+            total_weighted = total_weighted + weight * std.f64.max(t.end_time, fcp_ms)
+            total_weight = total_weight + weight
+        }
+    }
+    if total_weight <= 0.0 {
+        return fcp_ms
+    }
+    total_weighted / total_weight
+}
+
+// ---------------------------------------------------------------------------
+// Fallback when requests list is empty (trace-only mode)
+// ---------------------------------------------------------------------------
+
+priv fn compute_tti_from_tasks_only(tasks: Vec<LongTask>, floor_ms: f64) -> f64 {
+    let sorted = tasks.clone()
+    for i in 1..sorted.len() {
+        let key = sorted[i].clone()
+        let j = i
+        while j > 0 && sorted[j - 1].start_ms > key.start_ms {
+            sorted[j] = sorted[j - 1].clone()
+            j -= 1
+        }
+        sorted[j] = key
+    }
+    let tti = floor_ms
+    for i in 0..sorted.len() {
+        let lt = sorted[i]
+        if lt.duration_ms <= LANTERN_BLOCKING_TIME_THRESHOLD_MS {
+            continue
+        }
+        let end_ms = lt.start_ms + lt.duration_ms
+        if end_ms > tti {
+            if lt.start_ms - tti >= LANTERN_TTI_QUIET_WINDOW_MS {
+                break
+            }
+            tti = end_ms
+        }
+    }
+    tti
+}
+
+priv fn simulate_without_requests(observed: TraceMetrics, form_factor: FormFactor) -> TraceMetrics {
+    if !observed.has_trace {
+        return empty_trace()
+    }
+    let p = lantern_params(form_factor)
+    let rtt_add_ttfb: f64 = match form_factor {
+        .Mobile => 2.5 * p.rtt_ms
+        .Desktop => 0.5 * p.rtt_ms
+    }
+    let fcp_scale = 1.0 + 0.35 * (p.cpu_slowdown - 1.0)
+    let fcp_rtt_add: f64 = match form_factor {
+        .Mobile => 3.0 * p.rtt_ms
+        .Desktop => 1.0 * p.rtt_ms
+    }
+    let lcp_rtt_add: f64 = match form_factor {
+        .Mobile => 4.0 * p.rtt_ms
+        .Desktop => 1.5 * p.rtt_ms
+    }
+
+    let sim_ttfb = observed.ttfb_ms + rtt_add_ttfb
+    let sim_fcp = if observed.fcp_ms > 0.0 {
+        std.f64.max(sim_ttfb, observed.fcp_ms * fcp_scale + fcp_rtt_add)
+    } else {
+        sim_ttfb
+    }
+    let sim_lcp = if observed.lcp_ms > 0.0 {
+        std.f64.max(sim_fcp, observed.lcp_ms * fcp_scale + lcp_rtt_add)
+    } else {
+        sim_fcp
+    }
+    let sim_fmp = if observed.fmp_ms > 0.0 {
+        std.f64.max(sim_fcp, observed.fmp_ms * fcp_scale + fcp_rtt_add)
+    } else {
+        sim_fcp
+    }
+
+    let fcp_shift = std.f64.max(0.0, sim_fcp - observed.fcp_ms)
+    let scaled_tasks: Vec<LongTask> = []
+    for i in 0..observed.long_tasks.len() {
+        let lt = observed.long_tasks[i]
+        let mult = if lt.did_layout {
+            p.cpu_slowdown * LANTERN_DEFAULT_LAYOUT_TASK_MULTIPLIER
+        } else {
+            p.cpu_slowdown
+        }
+        scaled_tasks.push(LongTask {
+            start_ms: lt.start_ms + fcp_shift
+            duration_ms: std.f64.min(lt.duration_ms * mult, LANTERN_DEFAULT_MAX_CPU_TASK_MS)
+            script_url: lt.script_url.clone()
+            did_layout: lt.did_layout
+            did_parse: lt.did_parse
+            did_paint: lt.did_paint
+            did_eval_script: lt.did_eval_script
+            child_urls: lt.child_urls.clone()
+        })
+    }
+
+    let tti_floor = std.f64.max(sim_fcp, sim_lcp)
+    let sim_tti = if !scaled_tasks.is_empty() {
+        compute_tti_from_tasks_only(scaled_tasks, tti_floor)
+    } else if observed.tti_ms > 0.0 {
+        std.f64.max(tti_floor, observed.tti_ms * fcp_scale + fcp_rtt_add)
+    } else {
+        tti_floor
+    }
+
+    let sim_tbt: f64 = 0.0
+    let sim_max_fid: f64 = 16.0
+    if !scaled_tasks.is_empty() {
+        let evs: Vec<SimCpuEvent> = []
+        for i in 0..scaled_tasks.len() {
+            let lt = scaled_tasks[i]
+            let ev_end = lt.start_ms + lt.duration_ms
+            evs.push(SimCpuEvent { start: lt.start_ms, end: ev_end, duration: lt.duration_ms })
+            if ev_end > sim_fcp && lt.duration_ms > sim_max_fid {
+                sim_max_fid = lt.duration_ms
+            }
+        }
+        sim_tbt = sum_blocking_time(evs, sim_fcp, sim_tti)
+    } else {
+        sim_tbt = observed.tbt_ms * p.cpu_slowdown
+        if observed.max_potential_fid_ms > 0.0 {
+            sim_max_fid = observed.max_potential_fid_ms * p.cpu_slowdown
+        }
+    }
+
+    let sim_si = if observed.speed_index_ms > 0.0 {
+        std.f64.max(sim_fcp, observed.speed_index_ms * fcp_scale + fcp_rtt_add)
+    } else {
+        sim_fcp + 0.55 * std.f64.max(0.0, sim_lcp - sim_fcp)
+    }
+
+    TraceMetrics {
+        has_trace: true
+        nav_start_ms: observed.nav_start_ms
+        ttfb_ms: sim_ttfb
+        fcp_ms: sim_fcp
+        lcp_ms: sim_lcp
+        lcp_selector: observed.lcp_selector.clone()
+        lcp_url: observed.lcp_url.clone()
+        fmp_ms: sim_fmp
+        tbt_ms: sim_tbt
+        tti_ms: sim_tti
+        max_potential_fid_ms: sim_max_fid
+        speed_index_ms: sim_si
+        cls: observed.cls
+        inp_ms: observed.inp_ms
+        long_tasks: scaled_tasks
+        layout_shifts: observed.layout_shifts.clone()
+        main_thread_slices: scale_main_thread_slices(observed.main_thread_slices, p.cpu_slowdown)
+        total_bootup_ms: observed.total_bootup_ms * p.cpu_slowdown
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Point: Full Google Lighthouse 13.9.1 Lantern Simulator
+// ---------------------------------------------------------------------------
+
+pub fn simulate_lantern(
+    requests: Vec<NetworkRequest>,
+    observed: TraceMetrics,
+    form_factor: FormFactor,
+) -> TraceMetrics {
+    if requests.is_empty() {
+        return simulate_without_requests(observed, form_factor)
+    }
+
+    let p = lantern_params(form_factor)
+    let sim_opts = lantern_sim_options(p.rtt_ms, p.throughput_bps, p.cpu_slowdown)
+    let analysis = lantern_analyze_network(requests)
+
+    // Build CPU task source: real observed trace tasks when trace exists, or
+    // bundle-size script-eval synthesis ONLY when !observed.has_trace (static mode).
+    let total_js_bytes: u64 = 0
+    for i in 0..requests.len() {
+        let r = requests[i]
+        if lantern_eq_ci(r.resource_type, "script") {
+            let b = if r.decoded_bytes > 0 { r.decoded_bytes } else { r.transfer_bytes }
+            total_js_bytes += b
+        }
+    }
+
+    let cpu_source: Vec<LongTask> = []
+    if !observed.long_tasks.is_empty() {
+        for i in 0..observed.long_tasks.len() {
+            cpu_source.push(observed.long_tasks[i].clone())
+        }
+    } else if !observed.has_trace {
+        for i in 0..requests.len() {
+            let r = requests[i]
+            if lantern_eq_ci(r.resource_type, "script") {
+                let b = if r.decoded_bytes > 0 { r.decoded_bytes } else { r.transfer_bytes }
+                let exec_ms = (b.to_f64() / 1024.0) * 0.35
+                if exec_ms * p.cpu_slowdown > LANTERN_BLOCKING_TIME_THRESHOLD_MS {
+                    let end_t = if r.end_ms > 0.0 { r.end_ms } else { r.start_ms + 1.0 }
+                    cpu_source.push(LongTask {
+                        start_ms: end_t
+                        duration_ms: exec_ms
+                        script_url: r.url.clone()
+                        did_layout: false
+                        did_parse: false
+                        did_paint: false
+                        did_eval_script: true
+                        child_urls: [r.url.clone()]
+                    })
+                }
+            }
+        }
+    }
+
+    let graph = lantern_build_page_dependency_graph(requests, cpu_source, observed.fcp_ms)
+    if graph.nodes.is_empty() {
+        return simulate_without_requests(observed, form_factor)
+    }
+
+    let total_nodes = graph.nodes.len()
+    let main_frame_id = graph.nodes[graph.root_id].frame_id.clone()
+    let has_obs_fcp = observed.fcp_ms > 0.0
+    let fcp_cutoff = if has_obs_fcp { observed.fcp_ms } else { std.f64.INFINITY }
+
+    // 1. FirstContentfulPaint (exact FirstContentfulPaint.js: 0.5 opt + 0.5 pess)
+    let opt_fcp_mask = get_first_paint_based_mask(
+        graph,
+        fcp_cutoff,
+        .OptFcp,
+        main_frame_id,
+        has_obs_fcp,
+        false,
+    )
+    let pess_fcp_mask = get_first_paint_based_mask(
+        graph,
+        fcp_cutoff,
+        .PessFcp,
+        main_frame_id,
+        has_obs_fcp,
+        false,
+    )
+
+    let opt_fcp_sim = lantern_simulate(graph, opt_fcp_mask, requests, analysis, sim_opts)
+    let pess_fcp_sim = lantern_simulate(graph, pess_fcp_mask, requests, analysis, sim_opts)
+
+    let main_doc_timing = opt_fcp_sim.node_timings[graph.main_doc_id]
+    let raw_ttfb = main_doc_timing.start_time + main_doc_timing.conn_timing.time_to_first_byte
+    let sim_ttfb = std.f64.max(raw_ttfb, p.rtt_ms)
+    let opt_fcp = std.f64.max(sim_ttfb, opt_fcp_sim.time_in_ms)
+    let pess_fcp = std.f64.max(opt_fcp, pess_fcp_sim.time_in_ms)
+    let sim_fcp = 0.5 * opt_fcp + 0.5 * pess_fcp
+
+    // 2. LargestContentfulPaint (exact LargestContentfulPaint.js: 0.5 opt + 0.5 pess)
+    let has_img_lcp = !observed.lcp_url.is_empty()
+    let has_obs_lcp = observed.lcp_ms > 0.0
+    let lcp_cutoff = if has_obs_lcp { observed.lcp_ms } else { std.f64.INFINITY }
+    let is_same_frame_lcp = has_obs_fcp && has_obs_lcp && std.f64.abs(observed.lcp_ms - observed.fcp_ms) <= 1.0
+    let is_same_frame_text_lcp = !has_img_lcp && has_obs_fcp && (!has_obs_lcp || observed.lcp_ms <= observed.fcp_ms + 15.0)
+    let lcp_node_opt = find_lcp_node(graph, observed.lcp_url, lcp_cutoff)
+
+    let opt_lcp: f64 = opt_fcp
+    let pess_lcp: f64 = pess_fcp
+    let sim_lcp: f64 = sim_fcp
+
+    if !is_same_frame_text_lcp && (lcp_node_opt.is_some() || (has_obs_fcp && has_obs_lcp && observed.lcp_ms > observed.fcp_ms + 15.0)) {
+        // Build optimistic LCP mask
+        let opt_lcp_mask: Vec<bool> = match lcp_node_opt {
+            .Some(lcp_nid) => {
+                // Exact LargestContentfulPaint.getOptimisticGraph for image LCP:
+                // FCP optimistic graph + LCP node + CPU tasks evaluating scripts that initiated LCP
+                let mask = lantern_graph_close_ancestors(graph, opt_fcp_mask)
+                mask[lcp_nid] = true
+                // Collect ancestor script URLs of lcp_nid
+                let lcp_only: Vec<bool> = []
+                for _ in 0..total_nodes {
+                    lcp_only.push(false)
+                }
+                lcp_only[lcp_nid] = true
+                let lcp_anc = lantern_graph_close_ancestors(graph, lcp_only)
+                let init_script_urls: Set<str> = Set.new()
+                for i in 0..graph.network_node_count {
+                    if lcp_anc[i] && lantern_eq_ci(graph.nodes[i].resource_type, "script") {
+                        let _ = init_script_urls.insert(graph.nodes[i].url.clone())
+                    }
+                }
+                if init_script_urls.len() > 0 {
+                    let lcp_start = graph.nodes[lcp_nid].start_time_ms
+                    for i in graph.network_node_count..total_nodes {
+                        if graph.nodes[i].kind != .Cpu || graph.nodes[i].pruned {
+                            continue
+                        }
+                        if graph.nodes[i].start_time_ms > lcp_start {
+                            continue
+                        }
+                        let eval_urls = lantern_cpu_eval_script_urls(graph.nodes[i])
+                        for k in 0..eval_urls.len() {
+                            if init_script_urls.contains(eval_urls[k]) {
+                                mask[i] = true
+                                break
+                            }
+                        }
+                    }
+                }
+                mask
+            }
+            .None => {
+                get_first_paint_based_mask(
+                    graph,
+                    lcp_cutoff,
+                    .NotLowPriorityImage,
+                    main_frame_id,
+                    has_obs_fcp,
+                    false,
+                )
+            }
+        }
+
+        // Build pessimistic LCP mask (exact LargestContentfulPaint.getPessimisticGraph)
+        let pess_lcp_mask = get_first_paint_based_mask(
+            graph,
+            lcp_cutoff,
+            .AllNodes,
+            main_frame_id,
+            has_obs_fcp,
+            true,
+        )
+        if lcp_node_opt is .Some(lcp_nid) {
+            pess_lcp_mask[lcp_nid] = true
+        }
+
+        let opt_lcp_sim = lantern_simulate(graph, opt_lcp_mask, requests, analysis, sim_opts)
+        let pess_lcp_sim = lantern_simulate(graph, pess_lcp_mask, requests, analysis, sim_opts)
+
+        opt_lcp = std.f64.max(opt_fcp, opt_lcp_sim.time_in_ms)
+
+        // Exact LargestContentfulPaint.getEstimateFromSimulation for pessimistic LCP
+        let pess_lcp_raw: f64 = pess_fcp
+        let used_same_frame_node = false
+        if is_same_frame_lcp {
+            if lcp_node_opt is .Some(lcp_nid) {
+                if pess_lcp_sim.node_timings[lcp_nid].included {
+                    pess_lcp_raw = std.f64.max(pess_lcp_sim.node_timings[lcp_nid].end_time, pess_fcp)
+                    used_same_frame_node = true
+                }
+            }
+        }
+        if !used_same_frame_node {
+            let max_end: f64 = pess_fcp
+            for i in 0..total_nodes {
+                let t = pess_lcp_sim.node_timings[i]
+                if t.included && is_not_low_priority_image_node(graph.nodes[i]) {
+                    if t.end_time > max_end {
+                        max_end = t.end_time
+                    }
+                }
+            }
+            pess_lcp_raw = max_end
+        }
+        pess_lcp = std.f64.max(opt_lcp, pess_lcp_raw)
+        sim_lcp = std.f64.max(sim_fcp, 0.5 * opt_lcp + 0.5 * pess_lcp)
+    }
+
+    // 3. Interactive (TTI): exact Interactive.js (0.45 opt + 0.55 pess, 5000ms quiet window)
+    let opt_tti_mask = build_optimistic_tti_mask(graph)
+    let full_mask: Vec<bool> = []
+    for i in 0..total_nodes {
+        full_mask.push(!graph.nodes[i].pruned)
+    }
+
+    let opt_tti_sim = lantern_simulate(graph, opt_tti_mask, requests, analysis, sim_opts)
+    let full_sim = lantern_simulate(graph, full_mask, requests, analysis, sim_opts)
+
+    let opt_tti = compute_tti_from_sim(graph, opt_tti_sim, opt_lcp)
+    let pess_tti = compute_tti_from_sim(graph, full_sim, pess_lcp)
+    let sim_tti = std.f64.max(
+        std.f64.max(sim_fcp, sim_lcp),
+        0.45 * opt_tti + 0.55 * pess_tti,
+    )
+
+    // 4. TotalBlockingTime & MaxPotentialFID (exact TotalBlockingTime.js + MaxPotentialFID.js)
+    let full_cpu_events = extract_cpu_events(graph, full_sim, LANTERN_BLOCKING_TIME_THRESHOLD_MS)
+    // Exact cross-pairing:
+    //   optimistic TBT uses [pess_fcp, opt_tti]
+    //   pessimistic TBT uses [opt_fcp, pess_tti]
+    let opt_tbt = sum_blocking_time(full_cpu_events, pess_fcp, opt_tti)
+    let pess_tbt = sum_blocking_time(full_cpu_events, opt_fcp, pess_tti)
+    let sim_tbt = 0.5 * opt_tbt + 0.5 * pess_tbt
+
+    // Exact MaxPotentialFID cross-pairing:
+    //   optimistic FID uses tasks ending after pess_fcp
+    //   pessimistic FID uses tasks ending after opt_fcp
+    let opt_fid = compute_max_potential_fid_after(graph, full_sim, pess_fcp)
+    let pess_fid = compute_max_potential_fid_after(graph, full_sim, opt_fcp)
+    let sim_max_fid = 0.5 * opt_fid + 0.5 * pess_fid
+
+    // 5. SpeedIndex (exact SpeedIndex.js scaled coefficients + layout-based SI)
+    let layout_si = compute_layout_based_speed_index(graph, full_sim, pess_fcp)
+    let si_mult = std.f64.max((p.rtt_ms - 30.0) / (150.0 - 30.0), 0.0)
+    let si_coeff_opt = 0.5 + (1.4 - 0.5) * si_mult
+    let si_coeff_pess = 0.5 + (0.4 - 0.5) * si_mult
+    let sim_si: f64 = if observed.speed_index_ms > 0.0 {
+        std.f64.max(sim_fcp, si_coeff_opt * observed.speed_index_ms + si_coeff_pess * layout_si)
+    } else {
+        let tbt_drag = std.f64.min(sim_tbt * 0.35, 3500.0)
+        let fallback_si = sim_fcp + 0.55 * std.f64.max(0.0, sim_lcp - sim_fcp) + tbt_drag
+        std.f64.max(sim_fcp, std.f64.max(fallback_si, layout_si))
+    }
+
+    // 6. Reconstruct simulated LongTasks, FMP, and bootup time
+    let sim_tasks: Vec<LongTask> = []
+    for i in graph.network_node_count..total_nodes {
+        let node = graph.nodes[i]
+        if node.kind != .Cpu || node.pruned {
+            continue
+        }
+        let t = full_sim.node_timings[i]
+        if t.included && t.duration > 0.0 {
+            sim_tasks.push(LongTask {
+                start_ms: t.start_time
+                duration_ms: t.duration
+                script_url: node.script_url.clone()
+                did_layout: node.did_layout
+                did_parse: node.did_parse
+                did_paint: node.did_paint
+                did_eval_script: node.did_eval_script
+                child_urls: node.child_urls.clone()
+            })
+        }
+    }
+
+    let sim_fmp = if observed.fmp_ms > 0.0 && has_obs_fcp {
+        sim_fcp + std.f64.max(0.0, observed.fmp_ms - observed.fcp_ms) * (0.5 + 0.5 * p.cpu_slowdown)
+    } else {
+        sim_fcp
+    }
+
+    let sim_bootup = if observed.total_bootup_ms > 0.0 {
+        observed.total_bootup_ms * p.cpu_slowdown
+    } else {
+        (total_js_bytes.to_f64() / 1024.0) * 0.4 * p.cpu_slowdown
+    }
+
+    TraceMetrics {
+        has_trace: true
+        nav_start_ms: observed.nav_start_ms
+        ttfb_ms: sim_ttfb
+        fcp_ms: sim_fcp
+        lcp_ms: sim_lcp
+        lcp_selector: observed.lcp_selector.clone()
+        lcp_url: observed.lcp_url.clone()
+        fmp_ms: sim_fmp
+        tbt_ms: sim_tbt
+        tti_ms: sim_tti
+        max_potential_fid_ms: sim_max_fid
+        speed_index_ms: sim_si
+        cls: observed.cls
+        inp_ms: observed.inp_ms
+        long_tasks: sim_tasks
+        layout_shifts: observed.layout_shifts.clone()
+        main_thread_slices: scale_main_thread_slices(observed.main_thread_slices, p.cpu_slowdown)
+        total_bootup_ms: sim_bootup
+    }
+}

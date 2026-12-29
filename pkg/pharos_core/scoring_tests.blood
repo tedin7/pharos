@@ -1,0 +1,162 @@
+namespace pharos_core
+
+fn scoring_approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+fn scoring_make_scored_audit(id: str, cat: CategoryId, weight: u64, score: f64) -> AuditResult {
+    AuditResult {
+        id: id.clone()
+        title: id.clone()
+        description: ""
+        category: cat
+        weight: weight
+        display_mode: .Numeric
+        outcome: .Scored { score: score }
+        numeric_value: 0.0
+        numeric_unit: ""
+        display_value: ""
+        findings: []
+    }
+}
+
+test "scoring_erf_approx_accuracy" {
+    assert scoring_approx_eq(erf_approx(0.0), 0.0, 1e-7)
+    assert scoring_approx_eq(erf_approx(0.5), 0.5204998778, 2e-7)
+    assert scoring_approx_eq(erf_approx(1.0), 0.8427007929, 2e-7)
+    assert scoring_approx_eq(erf_approx(-1.0), -0.8427007929, 2e-7)
+    assert scoring_approx_eq(erf_approx(2.0), 0.9953222650, 2e-7)
+    assert scoring_approx_eq(erf_approx(-2.0), -0.9953222650, 2e-7)
+    assert scoring_approx_eq(erf_approx(25.0), 1.0, 1e-12)
+    assert scoring_approx_eq(erf_approx(-25.0), -1.0, 1e-12)
+}
+
+test "scoring_log_normal_anchors" {
+    // At val <= 0.0 -> 1.0
+    assert log_normal_score(0.0, 1800.0, 3000.0) == 1.0
+    assert log_normal_score(-50.0, 1800.0, 3000.0) == 1.0
+    // At p10 -> 0.90
+    assert scoring_approx_eq(log_normal_score(1800.0, 1800.0, 3000.0), 0.9, 1e-5)
+    // At median -> 0.50
+    assert scoring_approx_eq(log_normal_score(3000.0, 1800.0, 3000.0), 0.5, 1e-5)
+    // Monotonically decreasing
+    let s1 = log_normal_score(1000.0, 1800.0, 3000.0)
+    let s2 = log_normal_score(2500.0, 1800.0, 3000.0)
+    let s3 = log_normal_score(6000.0, 1800.0, 3000.0)
+    assert s1 > 0.9
+    assert s2 > 0.5 && s2 < 0.9
+    assert s3 < 0.5 && s3 >= 0.0
+}
+
+test "scoring_mobile_and_desktop_curves" {
+    // Mobile anchors (p10 -> 0.9, median -> 0.5)
+    assert scoring_approx_eq(score_fcp(1800.0, .Mobile), 0.9, 1e-5)
+    assert scoring_approx_eq(score_fcp(3000.0, .Mobile), 0.5, 1e-5)
+    assert scoring_approx_eq(score_speed_index(3387.0, .Mobile), 0.9, 1e-5)
+    assert scoring_approx_eq(score_speed_index(5800.0, .Mobile), 0.5, 1e-5)
+    assert scoring_approx_eq(score_lcp(2500.0, .Mobile), 0.9, 1e-5)
+    assert scoring_approx_eq(score_lcp(4000.0, .Mobile), 0.5, 1e-5)
+    assert scoring_approx_eq(score_tbt(200.0, .Mobile), 0.9, 1e-5)
+    assert scoring_approx_eq(score_tbt(600.0, .Mobile), 0.5, 1e-5)
+    assert scoring_approx_eq(score_cls(0.1, .Mobile), 0.9, 1e-5)
+    assert scoring_approx_eq(score_cls(0.25, .Mobile), 0.5, 1e-5)
+    assert scoring_approx_eq(score_ttfb(800.0, .Mobile), 0.9, 1e-5)
+    assert scoring_approx_eq(score_ttfb(1800.0, .Mobile), 0.5, 1e-5)
+    assert scoring_approx_eq(score_tti(3800.0, .Mobile), 0.9, 1e-5)
+    assert scoring_approx_eq(score_tti(7300.0, .Mobile), 0.5, 1e-5)
+    assert scoring_approx_eq(score_fid(130.0, .Mobile), 0.9, 1e-5)
+    assert scoring_approx_eq(score_fid(250.0, .Mobile), 0.5, 1e-5)
+
+    // Desktop anchors (p10 -> 0.9, median -> 0.5)
+    assert scoring_approx_eq(score_fcp(934.0, .Desktop), 0.9, 1e-5)
+    assert scoring_approx_eq(score_fcp(1600.0, .Desktop), 0.5, 1e-5)
+    assert scoring_approx_eq(score_speed_index(1311.0, .Desktop), 0.9, 1e-5)
+    assert scoring_approx_eq(score_speed_index(2300.0, .Desktop), 0.5, 1e-5)
+    assert scoring_approx_eq(score_lcp(1200.0, .Desktop), 0.9, 1e-5)
+    assert scoring_approx_eq(score_lcp(2400.0, .Desktop), 0.5, 1e-5)
+    assert scoring_approx_eq(score_tbt(150.0, .Desktop), 0.9, 1e-5)
+    assert scoring_approx_eq(score_tbt(350.0, .Desktop), 0.5, 1e-5)
+    assert scoring_approx_eq(score_cls(0.1, .Desktop), 0.9, 1e-5)
+    assert scoring_approx_eq(score_cls(0.25, .Desktop), 0.5, 1e-5)
+    assert scoring_approx_eq(score_ttfb(600.0, .Desktop), 0.9, 1e-5)
+    assert scoring_approx_eq(score_ttfb(1200.0, .Desktop), 0.5, 1e-5)
+    assert scoring_approx_eq(score_tti(2468.0, .Desktop), 0.9, 1e-5)
+    assert scoring_approx_eq(score_tti(4500.0, .Desktop), 0.5, 1e-5)
+    assert scoring_approx_eq(score_fid(100.0, .Desktop), 0.9, 1e-5)
+    assert scoring_approx_eq(score_fid(200.0, .Desktop), 0.5, 1e-5)
+}
+
+test "scoring_compute_category_weighted_mean" {
+    let audits: Vec<AuditResult> = [
+        scoring_make_scored_audit("first-contentful-paint", .Performance, 10, 1.0)
+        scoring_make_scored_audit("speed-index", .Performance, 10, 0.8)
+        scoring_make_scored_audit("largest-contentful-paint", .Performance, 25, 0.9)
+        scoring_make_scored_audit("total-blocking-time", .Performance, 30, 0.5)
+        scoring_make_scored_audit("cumulative-layout-shift", .Performance, 25, 0.4)
+        // Weight 0 audit should affect counts but NOT weighted mean
+        scoring_make_scored_audit("dom-size", .Performance, 0, 0.0)
+        // Other category should be ignored
+        scoring_make_scored_audit("image-alt", .Accessibility, 10, 0.0)
+        // Not applicable
+        AuditResult {
+            id: "redirects"
+            title: "Redirects"
+            description: ""
+            category: .Performance
+            weight: 0
+            display_mode: .NotApplicable
+            outcome: .NotApplicable
+            numeric_value: 0.0
+            numeric_unit: ""
+            display_value: ""
+            findings: []
+        }
+    ]
+    let cs = compute_category_score(audits, .Performance)
+    // Expected weighted mean: (10*1.0 + 10*0.8 + 25*0.9 + 30*0.5 + 25*0.4) / 100 = 65.5 / 100 = 0.655
+    assert scoring_approx_eq(cs.score, 0.655, 1e-6)
+    assert cs.passed == 2
+    assert cs.warnings == 2
+    assert cs.failed == 2
+    assert cs.not_applicable == 1
+    assert cs.title == "Performance"
+}
+
+test "scoring_edge_cases_and_empty_category" {
+    assert log_normal_score(std.f64.INFINITY, 1800.0, 3000.0) == 0.0
+    assert log_normal_score(std.f64.NAN, 1800.0, 3000.0) == 1.0
+    assert log_normal_score(1000000.0, 1800.0, 3000.0) >= 0.0
+    assert log_normal_score(1000000.0, 1800.0, 3000.0) < 0.01
+
+    // Empty category returns 1.0 with zero counts
+    let empty: Vec<AuditResult> = []
+    let cs_empty = compute_category_score(empty, .Seo)
+    assert cs_empty.score == 1.0
+    assert cs_empty.passed == 0
+    assert cs_empty.failed == 0
+    assert cs_empty.warnings == 0
+    assert cs_empty.not_applicable == 0
+    assert cs_empty.title == "SEO"
+
+    // Error audit increments failed count
+    let with_err: Vec<AuditResult> = [
+        AuditResult {
+            id: "broken-audit"
+            title: "Broken"
+            description: ""
+            category: .Performance
+            weight: 10
+            display_mode: .Error
+            outcome: .Error { message: "timeout" }
+            numeric_value: 0.0
+            numeric_unit: ""
+            display_value: ""
+            findings: []
+        }
+        scoring_make_scored_audit("first-contentful-paint", .Performance, 10, 0.8)
+    ]
+    let cs_err = compute_category_score(with_err, .Performance)
+    assert scoring_approx_eq(cs_err.score, 0.8, 1e-6)
+    assert cs_err.warnings == 1
+    assert cs_err.failed == 1
+}

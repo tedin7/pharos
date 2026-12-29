@@ -1,0 +1,174 @@
+namespace pharos_core
+
+test "scan_html parses doctype, lang, meta, links, headings, images, forms, jsonld, font-face" {
+    let html = """
+<!DOCTYPE html>
+<html lang="en-US" xml:lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Pharos &amp; Lighthouse</title>
+  <meta name="description" content="Fast native web auditor">
+  <meta name="robots" content="index, follow">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta property="og:title" content="Pharos">
+  <meta property="og:image" content="https://example.com/og.png">
+  <link rel="canonical" href="https://example.com/">
+  <link rel="alternate" hreflang="it" href="https://example.com/it/">
+  <link rel="preconnect" href="https://cdn.example.com">
+  <style>
+    @font-face { font-family: "Custom"; src: url(/f.woff2); }
+    @font-face { font-family: "Good"; src: url(/g.woff2); font-display: swap; }
+  </style>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"Pharos"}</script>
+</head>
+<body>
+  <a href="#main-content">Skip to main</a>
+  <!-- comment with <img src="ignored.png"> -->
+  <main id="main-content">
+    <h1>Welcome</h1>
+    <h2>Details</h2>
+    <img src="/hero.webp?v=2" alt="Hero banner" width="800" height="400" loading="eager" fetchpriority="high">
+    <a href="/about" rel="noopener">About us</a>
+    <a href="javascript:void(0)">Bad link</a>
+    <form>
+      <label for="email">Email</label>
+      <input id="email" type="email" name="email" onpaste="return false">
+      <button type="submit">Send</button>
+    </form>
+    <div id="dup">One</div>
+    <div id="dup">Two</div>
+  </main>
+</body>
+</html>
+"""
+    let dom = scan_html(html, "https://example.com/")
+    assert dom.has_doctype
+    assert dom.charset == "UTF-8"
+    assert dom.html_lang == "en-US"
+    assert dom.html_xml_lang == "en"
+    assert dom.title == "Pharos & Lighthouse"
+    assert dom.meta_description == "Fast native web auditor"
+    assert dom.meta_robots == "index, follow"
+    assert dom.meta_viewport == "width=device-width, initial-scale=1"
+    assert !dom.has_meta_refresh
+    assert dom.canonical_url == "https://example.com/"
+    assert dom.hreflang_entries.len() == 1
+    assert dom.hreflang_entries[0].name == "it"
+    assert dom.og_tags.len() == 2
+    assert dom.json_ld_blocks.len() == 1
+    assert dom.preconnect_origins.len() == 1
+    assert dom.font_face_without_display == 1
+    assert dom.has_main_landmark
+    assert dom.has_skip_link
+    assert !dom.body_aria_hidden
+    assert dom.duplicate_ids.len() == 1
+    assert dom.duplicate_ids[0] == "dup"
+    assert dom.headings.len() == 2
+    assert dom.headings[0].level == 1
+    assert dom.headings[0].text == "Welcome"
+    assert dom.headings[1].level == 2
+    assert dom.images.len() == 1
+    assert dom.images[0].has_alt
+    assert dom.images[0].alt == "Hero banner"
+    assert dom.images[0].width_attr == 800
+    assert dom.images[0].height_attr == 400
+    assert dom.images[0].format == "webp"
+    assert dom.images[0].fetch_priority == "high"
+    assert dom.links.len() == 3
+    assert dom.links[0].is_crawlable
+    assert dom.links[1].is_crawlable
+    assert dom.links[1].text == "About us"
+    assert !dom.links[2].is_crawlable
+    assert dom.form_controls.len() == 2
+    assert dom.form_controls[0].has_label
+    assert dom.form_controls[0].prevents_paste
+    assert dom.total_nodes > 15
+    assert dom.max_depth >= 4
+    assert dom.max_children >= 4
+}
+
+test "scan_html detects body aria-hidden, meta refresh, inline colors, and wrapped label" {
+    let html = """
+<html lang="en">
+<head><meta http-equiv="refresh" content="5;url=https://example.com/"></head>
+<body aria-hidden="true">
+  <p style="color: #777; background-color: #ffffff; font-size: 14px; font-weight: bold;">Low contrast</p>
+  <label>Username <input type="text" name="u"></label>
+</body>
+</html>
+"""
+    let dom = scan_html(html, "https://example.com/")
+    assert dom.has_meta_refresh
+    assert dom.body_aria_hidden
+    assert dom.form_controls.len() == 1
+    assert dom.form_controls[0].has_label
+    let found_colored = false
+    let i: u64 = 0
+    while i < dom.elements.len() {
+        if dom.elements[i].has_colors {
+            found_colored = true
+            assert dom.elements[i].fg_rgb == 0x777777
+            assert dom.elements[i].bg_rgb == 0xFFFFFF
+            assert dom.elements[i].is_bold
+        }
+        i += 1
+    }
+    assert found_colored
+}
+
+test "enrich_snapshot_from_html populates dom, detects vulnerable js libs and mixed content" {
+    let snap = empty_snapshot("https://example.com/")
+    snap.html = """
+<!doctype html>
+<html lang="en">
+<head>
+  <title>Shop</title>
+  <script src="https://cdn.example.com/jquery-3.4.1.min.js"></script>
+  <script src="http://insecure.example.com/widget.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Shop</h1>
+    <img src="http://insecure.example.com/banner.jpg" alt="Banner" width="400" height="200">
+    <a href="http://external.example.com/">External link is not mixed content</a>
+  </main>
+</body>
+</html>
+"""
+    let enriched = enrich_snapshot_from_html(snap)
+    assert enriched.dom.total_nodes > 5
+    assert enriched.dom.title == "Shop"
+    assert enriched.js_libraries.len() >= 1
+    assert enriched.vulnerable_libraries.len() >= 1
+    assert enriched.mixed_content_urls.len() == 2
+}
+
+test "scan_html handles empty, malformed unclosed HTML, UTF-8 multibyte text, and rgb() colors" {
+    let empty = scan_html("", "https://example.com/")
+    assert empty.total_nodes == 0
+    assert !empty.has_doctype
+
+    let messy = """
+<html lang="it">
+<head><title>Città &amp; Café — Treni</title></head>
+<body>
+  <div style="color: rgb(10, 20, 30); background: white">
+    <p>Unclosed paragraph with UTF-8 €12,50
+    <img src="data:image/svg+xml;base64,PHN2Zz4=" alt="Icon">
+"""
+    let dom = scan_html(messy, "https://example.com/")
+    assert dom.html_lang == "it"
+    assert dom.title == "Città & Café — Treni"
+    assert dom.images.len() == 1
+    assert dom.images[0].format == "svg"
+    let found_rgb = false
+    let i: u64 = 0
+    while i < dom.elements.len() {
+        if dom.elements[i].has_colors && dom.elements[i].fg_rgb == 0x0A141E && dom.elements[i].bg_rgb == 0xFFFFFF {
+            found_rgb = true
+        }
+        i += 1
+    }
+    assert found_rgb
+}
+

@@ -1,0 +1,2163 @@
+namespace pharos_cdp
+
+pub struct CdpConfig {
+    pub chrome_path: str
+    pub form_factor: pharos_core.FormFactor
+    pub throttling: pharos_core.ThrottlingMode
+    pub timeout_ms: u64
+    pub headless: bool
+    pub deep_trace: bool = false
+    pub quiet_ms: u64 = 0
+}
+
+pub fn default_cdp_config() -> CdpConfig {
+    CdpConfig {
+        chrome_path: ""
+        form_factor: .Mobile
+        throttling: .Simulated
+        timeout_ms: 30000
+        headless: true
+        deep_trace: false
+        quiet_ms: 0
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    (try std.sys.Fs.stat(path)).is_ok()
+}
+
+pub fn detect_chrome_executable() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PHAROS_CHROME") is .Some(p) {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if std.sys.Env.var("CHROME_PATH") is .Some(p) {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    let candidates: Vec<str> = [
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable"
+    ]
+    for candidate in candidates {
+        if path_exists(candidate) { return candidate.clone() }
+    }
+    "chromium"
+}
+
+priv const MOBILE_UA: str = "Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36"
+priv const DESKTOP_UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+
+priv const PERF_OBSERVER_INIT_JS: str = r#"(() => {
+  const s = { fcpMs: 0, lcpMs: 0, lcpSelector: '', lcpUrl: '', longTasks: [], layoutShifts: [], consoleErrors: [], deprecations: [] };
+  window.__pharos = s;
+  const selOf = (el) => {
+    if (!el || !el.tagName) return '';
+    let out = el.tagName.toLowerCase();
+    if (el.id) return out + '#' + el.id;
+    if (typeof el.className === 'string' && el.className.trim()) {
+      out += '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.');
+    }
+    return out;
+  };
+  try {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) {
+        if (e.name === 'first-contentful-paint' && s.fcpMs === 0) s.fcpMs = e.startTime;
+      }
+    }).observe({ type: 'paint', buffered: true });
+  } catch (_) {}
+  try {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) {
+        s.lcpMs = e.startTime || e.renderTime || e.loadTime || s.lcpMs;
+        if (e.element) s.lcpSelector = selOf(e.element);
+        if (e.url) s.lcpUrl = e.url;
+      }
+    }).observe({ type: 'largest-contentful-paint', buffered: true });
+  } catch (_) {}
+  try {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) {
+        if (s.layoutShifts.length < 100 && e.value > 0) {
+          const src = e.sources && e.sources[0] && e.sources[0].node ? selOf(e.sources[0].node) : '';
+          s.layoutShifts.push({ startTime: e.startTime, value: e.value, hadRecentInput: !!e.hadRecentInput, selector: src });
+        }
+      }
+    }).observe({ type: 'layout-shift', buffered: true });
+  } catch (_) {}
+  try {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) {
+        if (s.longTasks.length < 100) {
+          const attr = e.attribution && e.attribution[0] ? (e.attribution[0].containerSrc || e.attribution[0].name || '') : '';
+          s.longTasks.push({ startTime: e.startTime, duration: e.duration, scriptUrl: attr });
+        }
+      }
+    }).observe({ type: 'longtask', buffered: true });
+  } catch (_) {}
+  window.addEventListener('error', (ev) => {
+    if (s.consoleErrors.length < 50) {
+      s.consoleErrors.push({ source: 'javascript', level: 'error', text: String(ev.message || 'Uncaught error'), url: String(ev.filename || '') });
+    }
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    if (s.consoleErrors.length < 50) {
+      s.consoleErrors.push({ source: 'javascript', level: 'error', text: 'Unhandled rejection: ' + String(ev.reason || ''), url: location.href });
+    }
+  });
+  const origErr = console.error;
+  console.error = function(...args) {
+    if (s.consoleErrors.length < 50) {
+      s.consoleErrors.push({ source: 'console-api', level: 'error', text: args.map(String).join(' '), url: location.href });
+    }
+    return origErr.apply(this, args);
+  };
+  try {
+    document.addEventListener('securitypolicyviolation', (ev) => {
+      if (s.consoleErrors.length < 50) {
+        s.consoleErrors.push({ source: 'security', level: 'error', text: 'CSP violation: ' + String(ev.violatedDirective || '') + ' ' + String(ev.blockedURI || ''), url: location.href });
+      }
+    });
+  } catch (_) {}
+  try {
+    new ReportingObserver((reports) => {
+      for (const r of reports) {
+        if (r.type === 'deprecation' && s.deprecations.length < 30) {
+          s.deprecations.push(String((r.body && (r.body.message || r.body.id)) || 'deprecation'));
+        } else if (r.type === 'csp-violation' && s.consoleErrors.length < 50) {
+          s.consoleErrors.push({ source: 'security', level: 'error', text: String((r.body && r.body.blockedURL) || 'CSP violation'), url: location.href });
+        }
+      }
+    }, { types: ['deprecation', 'csp-violation'], buffered: true }).observe();
+  } catch (_) {}
+})();"#
+
+priv const SETTLE_JS: str = r##"(async () => {
+  await new Promise(resolve => {
+    requestAnimationFrame(() => {
+      const tStart = performance.now();
+      const poll = () => {
+        const now = performance.now();
+        const elapsed = now - tStart;
+        const lts = (window.__pharos && window.__pharos.longTasks) ? window.__pharos.longTasks : [];
+        let lastLtEnd = 0;
+        for (let i = 0; i < lts.length; i++) {
+          const e = (lts[i].startTime || 0) + (lts[i].duration || 0);
+          if (e > lastLtEnd) lastLtEnd = e;
+        }
+        // Wait briefly only if a main-thread long task just ran (CPU quiet), max 600ms
+        if (elapsed >= 600 || (elapsed >= 50 && (lastLtEnd === 0 || (now - lastLtEnd) >= 350))) {
+          resolve();
+        } else {
+          setTimeout(poll, 50);
+        }
+      };
+      poll();
+    });
+  });
+  return 'ok';
+})()"##
+
+priv const DOM_PROBE_JS: str = r##"(async () => {
+  // Start /robots.txt probe immediately in parallel with DOM analysis (zero sequential latency!)
+  const robotsPromise = (async () => {
+    try {
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), 1200);
+      const rr = await fetch('/robots.txt', { cache: 'no-store', signal: ctrl.signal });
+      clearTimeout(tid);
+      if (rr && rr.ok) {
+        const txt = await rr.text();
+        const low = txt.trimStart().toLowerCase();
+        return { hasRobotsTxt: true, robotsTxtValid: !low.startsWith('<!doctype html') && !low.startsWith('<html') };
+      }
+    } catch (_) {}
+    return { hasRobotsTxt: false, robotsTxtValid: true };
+  })();
+
+  const colorCache = new Map();
+  let colorCtx = null;
+  const parseRgba = (str) => {
+    if (!str || str === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
+    if (colorCache.has(str)) return colorCache.get(str);
+    const m = str.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
+    if (m) {
+      const a = m[4] === undefined ? 1 : parseFloat(m[4]);
+      const res = { r: Math.round(parseFloat(m[1])), g: Math.round(parseFloat(m[2])), b: Math.round(parseFloat(m[3])), a };
+      colorCache.set(str, res);
+      return res;
+    }
+    // CSS Color 4 fallback (oklab, oklch, color(srgb ...), space-separated rgb(r g b / a))
+    let res = null;
+    try {
+      if (!colorCtx) {
+        const cv = document.createElement('canvas');
+        cv.width = 1;
+        cv.height = 1;
+        colorCtx = cv.getContext('2d', { willReadFrequently: true });
+      }
+      if (colorCtx) {
+        colorCtx.clearRect(0, 0, 1, 1);
+        colorCtx.fillStyle = 'rgba(0,0,0,0)';
+        colorCtx.fillStyle = str;
+        colorCtx.fillRect(0, 0, 1, 1);
+        const d = colorCtx.getImageData(0, 0, 1, 1).data;
+        res = { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
+      }
+    } catch (_) {}
+    colorCache.set(str, res);
+    return res;
+  };
+  const packRgb = (c) => ((c.r & 255) << 16) | ((c.g & 255) << 8) | (c.b & 255);
+  const blendOver = (fg, bg) => {
+    const a = Math.max(0, Math.min(1, fg.a));
+    return {
+      r: Math.round(fg.r * a + bg.r * (1 - a)),
+      g: Math.round(fg.g * a + bg.g * (1 - a)),
+      b: Math.round(fg.b * a + bg.b * (1 - a)),
+      a: 1
+    };
+  };
+  const relLum = (c) => {
+    const ch = (v) => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+    return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
+  };
+  const rgbContrast = (c1, c2) => {
+    const l1 = relLum(c1), l2 = relLum(c2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const vh = window.innerHeight || 823;
+  const vw = window.innerWidth || 412;
+  const rectsOverlap = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+
+  // Returns resolved {r,g,b,a:1} or null when background is indeterminable (gradient/image/opacity/obscured), matching axe-core incomplete skip
+  const effectiveBgObj = (el, r) => {
+    const layers = [];
+    let foundOpaqueBeforeBody = false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (parseFloat(cs.opacity) < 0.99) return null;
+      if (cs.backgroundImage && cs.backgroundImage !== 'none') return null;
+      const c = parseRgba(cs.backgroundColor);
+      if (c && c.a > 0) {
+        layers.push(c);
+        if (c.a >= 0.99) {
+          const tn = cur.tagName;
+          if (tn !== 'BODY' && tn !== 'HTML') foundOpaqueBeforeBody = true;
+          break;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    // If element is in the viewport, inspect the actual paint stack behind it to catch backdrops, hero images, and covering modals
+    if (r && r.width > 0 && r.height > 0) {
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (cx >= 0 && cx < vw && cy >= 0 && cy < vh && document.elementsFromPoint) {
+        const stack = document.elementsFromPoint(cx, cy);
+        let idx = -1;
+        for (let si = 0; si < stack.length; si++) {
+          const se = stack[si];
+          if (se === el || el.contains(se)) { idx = si; break; }
+          if (se.contains(el)) continue;
+          // Unrelated element painted ABOVE el: if opaque or media, el is obscured
+          const scs = getComputedStyle(se);
+          const sc = parseRgba(scs.backgroundColor);
+          if ((sc && sc.a >= 0.95) || (scs.backgroundImage && scs.backgroundImage !== 'none')) return null;
+        }
+        if (idx >= 0) {
+          const paintLayers = [];
+          for (let si = idx; si < stack.length; si++) {
+            const se = stack[si];
+            const stn = se.tagName;
+            if (se !== el && !el.contains(se) && (stn === 'IMG' || stn === 'VIDEO' || stn === 'CANVAS' || stn === 'PICTURE' || stn === 'SVG')) {
+              return null;
+            }
+            const scs = getComputedStyle(se);
+            if (parseFloat(scs.opacity) < 0.99) return null;
+            if (scs.backgroundImage && scs.backgroundImage !== 'none') return null;
+            const sc = parseRgba(scs.backgroundColor);
+            if (sc && sc.a > 0) {
+              paintLayers.push(sc);
+              if (sc.a >= 0.99) break;
+            }
+          }
+          let acc = { r: 255, g: 255, b: 255, a: 1 };
+          for (let i = paintLayers.length - 1; i >= 0; i--) acc = blendOver(paintLayers[i], acc);
+          return acc;
+        }
+      } else {
+        // Below the fold: walk up to a card-sized container (up to 6 hops, handles Emotion/CSS-in-JS cards without semantic tags) and check for overlapping media or gradient scrim
+        let host = el.closest('article,li,figure,a,[class*="card" i]');
+        if (!host) {
+          let p = el.parentElement;
+          let hh = 0;
+          while (p && p !== document.body && p !== document.documentElement && hh < 6) {
+            const ptn = p.tagName;
+            if (ptn === 'MAIN' || ptn === 'SECTION') break;
+            const pr = p.getBoundingClientRect();
+            if (pr.width >= 100 && pr.height >= 80 && pr.height <= 1200) host = p;
+            p = p.parentElement;
+            hh++;
+          }
+          if (!host) host = el.parentElement && el.parentElement.parentElement ? el.parentElement.parentElement : el.parentElement;
+        }
+        if (host && host !== document.body && host !== document.documentElement) {
+          const media = host.querySelectorAll('img,video,picture,canvas');
+          for (let mi = 0; mi < media.length && mi < 12; mi++) {
+            const mr = media[mi].getBoundingClientRect();
+            if (mr.width > 16 && mr.height > 16 && rectsOverlap(r, mr)) return null;
+          }
+          const overlays = host.querySelectorAll('div,span');
+          for (let di = 0; di < overlays.length && di < 16; di++) {
+            const d = overlays[di];
+            if (d === el || d.contains(el) || el.contains(d)) continue;
+            const dr = d.getBoundingClientRect();
+            if (dr.width > 16 && dr.height > 16 && rectsOverlap(r, dr)) {
+              const dcs = getComputedStyle(d);
+              if (dcs.backgroundImage && dcs.backgroundImage !== 'none') return null;
+            }
+          }
+        }
+      }
+    }
+    let acc = { r: 255, g: 255, b: 255, a: 1 };
+    for (let i = layers.length - 1; i >= 0; i--) acc = blendOver(layers[i], acc);
+    return acc;
+  };
+
+  const axeBlockDisplays = new Set(['block', 'list-item', 'table', 'flex', 'grid', 'flow-root']);
+  const axeInlineBlockDisplays = new Set(['inline-block', 'inline-flex', 'inline-grid', 'inline-table']);
+  const isAxeBlockDisplay = (disp) => !!disp && (axeBlockDisplays.has(disp) || disp.startsWith('table-'));
+  const isAxeInlineBlockDisplay = (disp) => !!disp && axeInlineBlockDisplays.has(disp);
+  const isAxeWidgetEl = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tn = el.tagName;
+    if (tn === 'BUTTON' || tn === 'INPUT' || tn === 'SELECT' || tn === 'TEXTAREA') return true;
+    if (tn === 'A' && el.hasAttribute('href')) return true;
+    const rl = (el.getAttribute('role') || '').trim().toLowerCase();
+    return rl === 'link' || rl === 'button' || rl === 'checkbox' || rl === 'radio' ||
+      rl === 'tab' || rl === 'menuitem' || rl === 'menuitemcheckbox' || rl === 'menuitemradio' ||
+      rl === 'switch' || rl === 'combobox' || rl === 'listbox' || rl === 'textbox' ||
+      rl === 'searchbox' || rl === 'slider' || rl === 'spinbutton' || rl === 'option' || rl === 'treeitem';
+  };
+  const isInTextBlock = (el, noLengthCompare = false, includeInlineBlock = false) => {
+    const st = getComputedStyle(el);
+    if (isAxeBlockDisplay(st.display) || (!includeInlineBlock && isAxeInlineBlockDisplay(st.display))) return false;
+    let blk = el.parentElement;
+    let hops = 0;
+    while (blk && blk !== document.documentElement && hops < 10) {
+      if (isAxeBlockDisplay(getComputedStyle(blk).display)) break;
+      blk = blk.parentElement;
+      hops++;
+    }
+    if (!blk || blk === document.documentElement) return false;
+    let parentText = '';
+    let widgetText = '';
+    let inBrBlock = 0;
+    const walkTB = (curr, depth) => {
+      if (!curr || inBrBlock === 2 || depth > 8) return;
+      if (curr === blk) {
+        const ch = curr.childNodes;
+        for (let i = 0; i < ch.length; i++) walkTB(ch[i], depth + 1);
+        return;
+      }
+      if (curr.nodeType === 3) {
+        parentText += curr.nodeValue || '';
+        return;
+      }
+      if (curr.nodeType !== 1) return;
+      const tn = curr.tagName;
+      if (tn === 'SCRIPT' || tn === 'STYLE' || tn === 'NOSCRIPT' || tn === 'TEMPLATE') return;
+      if (curr === el) inBrBlock = 1;
+      const cst = getComputedStyle(curr);
+      const nodeIsBlock = isAxeBlockDisplay(cst.display);
+      if (nodeIsBlock || tn === 'BR' || tn === 'HR') {
+        if (inBrBlock === 0) {
+          parentText = '';
+          widgetText = '';
+        } else {
+          inBrBlock = 2;
+        }
+        return;
+      }
+      if (curr.hasAttribute('hidden') || curr.getAttribute('aria-hidden') === 'true' ||
+          cst.display === 'none' || cst.visibility === 'hidden') return;
+      if (curr === el || isAxeWidgetEl(curr)) {
+        widgetText += curr.textContent || '';
+        return;
+      }
+      const ch = curr.childNodes;
+      for (let i = 0; i < ch.length; i++) walkTB(ch[i], depth + 1);
+    };
+    walkTB(blk, 0);
+    parentText = parentText.replace(/\s+/g, ' ').trim();
+    if (noLengthCompare) return parentText.length !== 0;
+    widgetText = widgetText.replace(/\s+/g, ' ').trim();
+    return parentText.length > widgetText.length;
+  };
+  const hasPseudoContent = (el) => {
+    for (const ps of ['::before', '::after']) {
+      try {
+        const c = getComputedStyle(el, ps).content;
+        if (c && c !== 'none' && c !== 'normal') return true;
+      } catch (_) {}
+    }
+    return false;
+  };
+  const hasNonColorDecoration = (el, st, bSt) => {
+    if (st.backgroundImage && st.backgroundImage !== 'none') return true;
+    for (const edge of ['borderBottom', 'borderTop', 'outline']) {
+      const eStyle = st[edge + 'Style'];
+      const eWidth = parseFloat(st[edge + 'Width'] || '0');
+      const eCol = parseRgba(st[edge + 'Color']);
+      if (eStyle && eStyle !== 'none' && eWidth > 0 && (!eCol || eCol.a > 0)) return true;
+    }
+    if (st.boxShadow && st.boxShadow !== 'none') return true;
+    const dec = (st.textDecorationLine || st.textDecoration || '').toLowerCase();
+    if (dec.includes('underline') || dec.includes('overline') || dec.includes('line-through')) return true;
+    if (bSt) {
+      const f1 = (st.fontFamily || '').split(/[,;]/)[0].trim().toLowerCase();
+      const f2 = (bSt.fontFamily || '').split(/[,;]/)[0].trim().toLowerCase();
+      if (f1 && f2 && f1 !== f2) return true;
+      if (st.textDecorationLine !== bSt.textDecorationLine ||
+          st.textDecorationStyle !== bSt.textDecorationStyle ||
+          st.fontWeight !== bSt.fontWeight ||
+          st.fontStyle !== bSt.fontStyle ||
+          st.fontSize !== bSt.fontSize) return true;
+    }
+    return false;
+  };
+  const hasStrongTextShadow = (ts) => {
+    if (!ts || ts === 'none') return false;
+    const rgbaMatches = ts.match(/rgba?\([^)]+\)/gi);
+    if (!rgbaMatches || rgbaMatches.length === 0) return true;
+    for (let i = 0; i < rgbaMatches.length; i++) {
+      const c = parseRgba(rgbaMatches[i]);
+      if (!c || c.a >= 0.1) return true;
+    }
+    return false;
+  };
+  const isAncestorHiddenOrDimmed = (el, checkOpacity = true) => {
+    let cur = el ? el.parentElement : null;
+    let hops = 0;
+    while (cur && cur !== document.documentElement && hops < 12) {
+      const cst = getComputedStyle(cur);
+      if (cst.display === 'none' || cst.visibility === 'hidden') return true;
+      if (checkOpacity && parseFloat(cst.opacity) < 0.99) return true;
+      if (!checkOpacity && parseFloat(cst.opacity) <= 0.01) return true;
+      if (cst.clip && cst.clip !== 'auto') return true;
+      if (cst.clipPath && cst.clipPath !== 'none') return true;
+      if (checkOpacity && cst.filter && cst.filter !== 'none') return true;
+      if (cst.overflow !== 'visible' || cst.overflowX !== 'visible' || cst.overflowY !== 'visible') {
+        const cr = cur.getBoundingClientRect();
+        if (cr.width <= 1 || cr.height <= 1) return true;
+      }
+      cur = cur.parentElement;
+      hops++;
+    }
+    return false;
+  };
+  const evalInlineLink = (a, st) => {
+    const rl = (a.getAttribute('role') || '').trim().toLowerCase();
+    if (rl && rl !== 'link') return '';
+    const aTxt = (a.innerText || '').trim();
+    if (!aTxt) return '';
+    if (!isInTextBlock(a, false, false)) return '';
+    let blk = a.parentElement;
+    let hops = 0;
+    while (blk && blk !== document.documentElement && hops < 10) {
+      const bd = getComputedStyle(blk).display;
+      if (isAxeBlockDisplay(bd) || bd === 'inline-block') break;
+      blk = blk.parentElement;
+      hops++;
+    }
+    if (!blk || blk === document.documentElement) return '';
+    const bSt = getComputedStyle(blk);
+    if (hasNonColorDecoration(a, st, bSt)) return 'pass';
+    for (let ci = 0; ci < a.children.length && ci < 4; ci++) {
+      if (hasNonColorDecoration(a.children[ci], getComputedStyle(a.children[ci]), null)) return 'pass';
+    }
+    if (hasPseudoContent(a)) return '';
+    const lBgObj = effectiveBgObj(a, a.getBoundingClientRect());
+    const bBgObj = effectiveBgObj(blk, null);
+    if (!lBgObj || !bBgObj) return '';
+    const bgContrast = Math.floor(rgbContrast(lBgObj, bBgObj) * 100) / 100;
+    if (bgContrast >= 3.0) return 'pass';
+    const rawL = parseRgba(st.color);
+    const rawB = parseRgba(bSt.color);
+    if (!rawL || !rawB) return '';
+    const lCol = rawL.a < 0.999 ? blendOver(rawL, lBgObj) : rawL;
+    const bCol = rawB.a < 0.999 ? blendOver(rawB, bBgObj) : rawB;
+    const txtContrast = Math.floor(rgbContrast(lCol, bCol) * 100) / 100;
+    if (txtContrast >= 3.0) return 'pass';
+    // Per axe-core link-in-text-block (allowSameColor: true)
+    if (txtContrast <= 1.005 && bgContrast <= 1.005) return 'pass';
+    return 'fail';
+  };
+  const htmlEl = document.documentElement;
+  let totalNodes = 0, maxDepth = 0, maxChildren = 0;
+  const seenIds = new Set(), dupIds = new Set();
+  const walk = (node, depth) => {
+    totalNodes++;
+    if (depth > maxDepth) maxDepth = depth;
+    if (node.nodeType === 1 && node.id) {
+      if (seenIds.has(node.id)) dupIds.add(node.id); else seenIds.add(node.id);
+    }
+    const ch = node.childNodes;
+    if (ch && ch.length > maxChildren) maxChildren = ch.length;
+    if (totalNodes < 15000 && ch) {
+      for (let i = 0; i < ch.length; i++) walk(ch[i], depth + 1);
+    }
+  };
+  if (htmlEl) walk(htmlEl, 1);
+
+  const metaContent = (name) => {
+    const m = document.querySelector('meta[name="' + name + '" i]');
+    return m ? (m.getAttribute('content') || '') : '';
+  };
+  const canonicalEl = document.querySelector('head link[rel="canonical" i], link[rel="canonical" i]');
+  const preconnects = Array.from(document.querySelectorAll('link[rel="preconnect" i]'))
+    .map(l => l.getAttribute('href') || '').filter(Boolean);
+  const hreflangEntries = Array.from(document.querySelectorAll('link[rel="alternate" i][hreflang]')).slice(0, 40)
+    .map(l => ({ name: l.getAttribute('hreflang') || '', value: l.getAttribute('href') || '' }));
+  const ogTags = Array.from(document.querySelectorAll('meta[property^="og:" i], meta[name^="og:" i]')).slice(0, 30)
+    .map(m => ({ name: m.getAttribute('property') || m.getAttribute('name') || '', value: m.getAttribute('content') || '' }));
+  const jsonLdBlocks = Array.from(document.querySelectorAll('script[type="application/ld+json" i]')).slice(0, 10)
+    .map(s => (s.textContent || '').trim().slice(0, 8192)).filter(Boolean);
+
+  const queryAllDeep = (root, selector, limit = 500) => {
+    const out = [];
+    const visit = (node) => {
+      if (!node || out.length >= limit) return;
+      try {
+        const matched = node.querySelectorAll(selector);
+        for (let i = 0; i < matched.length && out.length < limit; i++) out.push(matched[i]);
+        const all = node.querySelectorAll('*');
+        for (let i = 0; i < all.length && out.length < limit; i++) {
+          if (all[i].shadowRoot) visit(all[i].shadowRoot);
+        }
+      } catch (_) {}
+    };
+    visit(root);
+    return out;
+  };
+  // If any shadow-DOM image (e.g. async ad placement) is mid-download, give it up to 150ms to finish decoding
+  const pendingShadowImgs = queryAllDeep(document, 'img', 150).filter(im => im.getRootNode() !== document && (im.currentSrc || im.getAttribute('src')) && !im.complete);
+  if (pendingShadowImgs.length > 0) {
+    await Promise.race([
+      Promise.all(pendingShadowImgs.map(im => new Promise(res => { im.addEventListener('load', res, { once: true }); im.addEventListener('error', res, { once: true }); }))),
+      new Promise(res => setTimeout(res, 150))
+    ]);
+  }
+  const allImgs = queryAllDeep(document, 'img', 150);
+  const imgAltFails = [];
+  let imgAltApplicable = false;
+  let presConflictApplicable = false;
+  let presConflictFails = [];
+  const globalAriaSet = new Set(['aria-atomic','aria-braillelabel','aria-brailleroledescription','aria-busy','aria-controls','aria-current','aria-describedby','aria-description','aria-details','aria-disabled','aria-dropeffect','aria-errormessage','aria-flowto','aria-grabbed','aria-haspopup','aria-invalid','aria-keyshortcuts','aria-label','aria-labelledby','aria-live','aria-owns','aria-relevant','aria-roledescription']);
+  const images = allImgs.map(img => {
+    const r = img.getBoundingClientRect();
+    const cs = getComputedStyle(img);
+    const src = img.currentSrc || img.getAttribute('src') || '';
+    const ext = (src.split('?')[0].split('.').pop() || '').toLowerCase();
+    const wAttr = parseInt(img.getAttribute('width') || '0', 10) || 0;
+    const hAttr = parseInt(img.getAttribute('height') || '0', 10) || 0;
+    let dw = Math.round(r.width || 0);
+    let dh = Math.round(r.height || 0);
+    if ((dw === 0 || dh === 0) && (img.naturalWidth > 0 && img.naturalHeight > 0) && (wAttr > 0 || hAttr > 0)) {
+      dw = wAttr > 0 ? wAttr : img.naturalWidth;
+      dh = hAttr > 0 ? hAttr : img.naturalHeight;
+    }
+    // Per Lighthouse image-aspect-ratio: CSS object-fit (cover/contain/scale-down/none) preserves natural aspect ratio
+    const objFit = (cs.objectFit || 'fill').toLowerCase();
+    if (objFit !== 'fill' && img.naturalWidth > 0 && img.naturalHeight > 0 && dw > 0 && dh > 0) {
+      const natR = img.naturalWidth / img.naturalHeight;
+      dh = Math.max(1, Math.round(dw / natR));
+    }
+    // Exact axe-core image-alt visibility & name check (excludes hidden/aria-hidden/0x0 images)
+    const imgHidden = cs.display === 'none' || cs.visibility === 'hidden' ||
+      !!img.closest('[hidden],[aria-hidden="true"]') || (r.width === 0 && r.height === 0);
+    if (!imgHidden) {
+      imgAltApplicable = true;
+      const roleLow = (img.getAttribute('role') || '').trim().toLowerCase();
+      const hasAltAttr = img.hasAttribute('alt');
+      const hasAriaLbl = (img.getAttribute('aria-label') || '').trim().length > 0;
+      const hasTitle = (img.getAttribute('title') || '').trim().length > 0;
+      let hasLblBy = false;
+      const alb = (img.getAttribute('aria-labelledby') || '').trim();
+      if (alb) {
+        for (const rid of alb.split(/\s+/)) {
+          const ref = document.getElementById(rid);
+          if (ref && (ref.textContent || '').trim().length > 0) { hasLblBy = true; break; }
+        }
+      }
+      const isPres = roleLow === 'presentation' || roleLow === 'none';
+      if (!hasAltAttr && !hasAriaLbl && !hasLblBy && !hasTitle && !isPres && imgAltFails.length < 20) {
+        imgAltFails.push(src);
+      }
+      // Track visible, non-aria-hidden img[alt=""] for presentation-role-conflict (matching axe-core)
+      if (hasAltAttr && img.getAttribute('alt') === '') {
+        presConflictApplicable = true;
+        let hasGlob = false;
+        for (let ai = 0; ai < img.attributes.length; ai++) {
+          if (globalAriaSet.has(img.attributes[ai].name.toLowerCase())) { hasGlob = true; break; }
+        }
+        const ti = img.getAttribute('tabindex');
+        const imgFoc = ti !== null && !isNaN(parseInt(ti, 10));
+        if ((hasGlob || imgFoc) && presConflictFails.length < 5) {
+          presConflictFails.push({ tag: 'img', id: img.id || '', role: roleLow || 'presentation' });
+        }
+      }
+    }
+    return {
+      src,
+      alt: img.getAttribute('alt') || '',
+      hasAlt: img.hasAttribute('alt'),
+      hasWidth: img.hasAttribute('width'),
+      hasHeight: img.hasAttribute('height'),
+      widthAttr: wAttr,
+      heightAttr: hAttr,
+      naturalWidth: img.naturalWidth || 0,
+      naturalHeight: img.naturalHeight || 0,
+      displayedWidth: dw,
+      displayedHeight: dh,
+      loading: img.getAttribute('loading') || '',
+      fetchPriority: img.getAttribute('fetchpriority') || '',
+      isOffscreen: r.top > vh * 1.2 || r.left > vw * 1.2,
+      format: ext.length <= 5 ? ext : ''
+    };
+  });
+
+  const isVisibleEl = (el) => {
+    if (!el || el.closest('[hidden],[aria-hidden="true"]')) return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const resolveLblBy = (el) => {
+    const alb = (el.getAttribute('aria-labelledby') || '').trim();
+    if (!alb) return '';
+    const root = el.getRootNode ? el.getRootNode() : document;
+    const parts = alb.split(/\s+/).map(id => {
+      const ref = (root && root.getElementById ? root.getElementById(id) : null) || document.getElementById(id);
+      return ref ? (ref.textContent || '').trim() : '';
+    }).filter(Boolean);
+    return parts.join(' ');
+  };
+  const resolvePseudoContent = (el) => {
+    for (const ps of ['::before', '::after']) {
+      try {
+        const c = getComputedStyle(el, ps).content;
+        if (c && c !== 'none' && c !== 'normal' && c.length > 2 && (c[0] === '"' || c[0] === "'")) {
+          const inner = c.slice(1, -1).trim();
+          if (inner && /[a-zA-Z0-9\u00C0-\u024F]/.test(inner)) return inner;
+        }
+      } catch (_) {}
+    }
+    return '';
+  };
+  const resolveAccName = (el) => {
+    const al = (el.getAttribute('aria-label') || '').trim();
+    if (al) return al;
+    const lb = resolveLblBy(el);
+    if (lb) return lb;
+    const ti = (el.getAttribute('title') || '').trim();
+    if (ti) return ti;
+    const it = (el.innerText || '').trim();
+    if (it) return it;
+    const tc = (el.textContent || '').trim();
+    if (tc) return tc;
+    const imgAlt = el.querySelector('img[alt]');
+    if (imgAlt && imgAlt.getAttribute('alt')) return imgAlt.getAttribute('alt').trim();
+    const svgTitle = el.querySelector('svg title, svg desc');
+    if (svgTitle && (svgTitle.textContent || '').trim()) return svgTitle.textContent.trim();
+    const childLblBy = el.querySelector('[aria-labelledby]');
+    if (childLblBy) {
+      const clb = resolveLblBy(childLblBy);
+      if (clb) return clb;
+    }
+    const childTitled = el.querySelector('[aria-label],[title]');
+    if (childTitled) {
+      const ct = (childTitled.getAttribute('aria-label') || childTitled.getAttribute('title') || '').trim();
+      if (ct) return ct;
+    }
+    if (el.shadowRoot) {
+      const stc = (el.shadowRoot.textContent || '').trim();
+      if (stc) return stc;
+      const simg = el.shadowRoot.querySelector('img[alt],[aria-label],[title]');
+      if (simg) {
+        const sv = (simg.getAttribute('alt') || simg.getAttribute('aria-label') || simg.getAttribute('title') || '').trim();
+        if (sv) return sv;
+      }
+    }
+    const pseudo = resolvePseudoContent(el);
+    if (pseudo) return pseudo;
+    const val = typeof el.value === 'string' ? el.value.trim() : '';
+    if (val) return val;
+    return '';
+  };
+
+  const allAnchors = document.querySelectorAll('a');
+  const links = [];
+  let suspectLinks = 0;
+  const genericRx = /^(click here|click this|go|here|information|learn more|more|more info|more information|right here|read more|see more|start|this)[.!:?>\s]*$/i;
+  const hrefAssocAttrs = ['target', 'download', 'ping', 'rel', 'hreflang', 'type', 'referrerpolicy'];
+  const jsVoidRx = /javascript:void(\(|)0(\)|)/i;
+  const isRenderedTree = (el) => {
+    if (!el) return false;
+    if (typeof el.checkVisibility === 'function') {
+      try {
+        return el.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true });
+      } catch (_) {}
+    }
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cst = getComputedStyle(cur);
+      if (cst.display === 'none' || cst.visibility === 'hidden') return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+  for (let i = 0; i < allAnchors.length && i < 5000; i++) {
+    const a = allAnchors[i];
+    const hiddenAnchor = !!a.closest('[hidden],[aria-hidden="true"]') || !isRenderedTree(a);
+    const ast = hiddenAnchor ? null : getComputedStyle(a);
+    const isVisAnchor = !hiddenAnchor && ast.display !== 'none' && ast.visibility !== 'hidden' && parseFloat(ast.opacity) !== 0;
+    if (!isVisAnchor) {
+      // Exact Lighthouse 13.9.1 AnchorElements/link-text: even display:none containers (e.g. Wikipedia .printfooter)
+      // are inspected via a.innerText (which falls back to textContent on unrendered nodes).
+      // Emit ONLY suspect non-empty generic/raw-URL links with non-empty ariaLabel so A11y link-name is unaffected.
+      if (suspectLinks < 80) {
+        const href = (a.getAttribute('href') || '').trim();
+        const rel = (a.getAttribute('rel') || '').toLowerCase();
+        const hLow = href.toLowerCase();
+        if (href && !rel.includes('nofollow') && !hLow.startsWith('javascript:') && !hLow.startsWith('mailto:') && !hLow.startsWith('#')) {
+          const txt = (a.innerText || '').trim();
+          if (txt && (/^https?:\/\/\S+$/i.test(txt) || genericRx.test(txt))) {
+            suspectLinks++;
+            links.push({
+              href,
+              text: txt.slice(0, 120),
+              ariaLabel: txt.slice(0, 120),
+              rel: a.getAttribute('rel') || '',
+              target: a.getAttribute('target') || '',
+              isCrawlable: true
+            });
+          }
+        }
+      }
+      continue;
+    }
+    const ar = a.getBoundingClientRect();
+    const hasBox = (ar.width > 0 && ar.height > 0) || (a.hasAttribute('href') && a.tabIndex >= 0);
+    if (!hasBox) continue;
+    const rawHref = (a.getAttribute('href') || '').replace(/\s/g, '');
+    const href = (a.getAttribute('href') || '').trim();
+    const role = (a.getAttribute('role') || '').trim().toLowerCase();
+    const nameAttr = (a.getAttribute('name') || '').trim();
+    const txt = (a.innerText || a.textContent || '').trim();
+    const accName = resolveAccName(a);
+    const eff = txt || accName;
+    // Exact Lighthouse 13.9.1 crawlable-anchors semantics
+    let isCrawlable = true;
+    if (role.length > 0 || rawHref.toLowerCase().startsWith('mailto:') || nameAttr.length > 0 || (rawHref === '' && !!a.id)) {
+      isCrawlable = true;
+    } else if (rawHref.toLowerCase().startsWith('file:')) {
+      isCrawlable = false;
+    } else if (!a.hasAttribute('href')) {
+      // Placeholder <a> without href passes unless it has href-associated attrs or inline onclick
+      const hasAssoc = hrefAssocAttrs.some(at => a.hasAttribute(at));
+      isCrawlable = !(hasAssoc || a.hasAttribute('onclick'));
+    } else if (rawHref === '' || jsVoidRx.test(rawHref)) {
+      isCrawlable = false;
+    } else {
+      try { new URL(rawHref, location.href); } catch (_) { isCrawlable = false; }
+    }
+    const isRawUrlText = /^https?:\/\/\S+$/i.test(txt);
+    const isSuspect = !isCrawlable || !eff || (!!txt && genericRx.test(txt)) || isRawUrlText;
+    if (links.length < 200 || (isSuspect && suspectLinks < 80)) {
+      if (links.length >= 200) suspectLinks++;
+      links.push({
+        href,
+        text: txt.slice(0, 120),
+        ariaLabel: accName.slice(0, 120),
+        rel: a.getAttribute('rel') || '',
+        target: a.getAttribute('target') || '',
+        isCrawlable
+      });
+    }
+  }
+
+  const headings = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"]'))
+    .filter(isVisibleEl)
+    .slice(0, 120)
+    .map(h => {
+      const tn = h.tagName.toLowerCase();
+      const lvl = (tn.length === 2 && tn[0] === 'h')
+        ? (parseInt(tn.slice(1), 10) || 1)
+        : (parseInt(h.getAttribute('aria-level') || '2', 10) || 2);
+      return {
+        level: Math.max(1, Math.min(6, lvl)),
+        text: (h.innerText || h.textContent || '').trim().slice(0, 120)
+      };
+    });
+
+  const isVisibleLabel = (lbl) => {
+    if (!lbl) return false;
+    if (lbl.getAttribute('aria-hidden') === 'true' || lbl.closest('[aria-hidden="true"],[hidden]')) return false;
+    const st = getComputedStyle(lbl);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    return resolveAccName(lbl).length > 0;
+  };
+  const isAtVisibleFormControl = (el) => {
+    if (!el || el.closest('[hidden],[aria-hidden="true"]')) return false;
+    return isRenderedTree(el);
+  };
+  const formControls = queryAllDeep(document, 'input,select,textarea', 150)
+    .filter(el => {
+      const tp = (el.getAttribute('type') || '').toLowerCase();
+      if (tp === 'hidden') return false;
+      return isAtVisibleFormControl(el);
+    })
+    .map(el => {
+    const id = el.id || '';
+    const root = el.getRootNode ? el.getRootNode() : document;
+    const wrapLbl = el.closest('label');
+    const forLbl = id ? ((root.querySelector ? root.querySelector('label[for="' + CSS.escape(id) + '"]') : null) || document.querySelector('label[for="' + CSS.escape(id) + '"]')) : null;
+    const lblBy = (el.getAttribute('aria-labelledby') || '').trim();
+    let hasVisibleLblBy = false;
+    if (lblBy) {
+      for (const refId of lblBy.split(/\s+/)) {
+        const refEl = (root.getElementById ? root.getElementById(refId) : null) || document.getElementById(refId);
+        if (refEl && isVisibleLabel(refEl)) {
+          hasVisibleLblBy = true;
+          break;
+        }
+      }
+    }
+    const ariaLbl = (el.getAttribute('aria-label') || '').trim();
+    const titleAttr = (el.getAttribute('title') || '').trim();
+    const tpLow = (el.getAttribute('type') || '').toLowerCase();
+    const btnVal = (el.tagName.toLowerCase() === 'input' && (tpLow === 'button' || tpLow === 'submit' || tpLow === 'reset'))
+      ? (typeof el.value === 'string' ? el.value.trim() : '') : '';
+    const hasLabel = !!(
+      (wrapLbl && isVisibleLabel(wrapLbl)) ||
+      (forLbl && isVisibleLabel(forLbl)) ||
+      ariaLbl ||
+      hasVisibleLblBy ||
+      titleAttr
+    );
+    return {
+      tag: el.tagName.toLowerCase(),
+      inputType: el.getAttribute('type') || '',
+      id,
+      name: el.getAttribute('name') || '',
+      hasLabel,
+      ariaLabel: ariaLbl || titleAttr || btnVal,
+      alt: el.getAttribute('alt') || '',
+      preventsPaste: el.hasAttribute('onpaste')
+    };
+  });
+
+  const isActuallyFocusable = (el, stOpt) => {
+    if (!el || el.disabled) return false;
+    if (el.closest('[inert],fieldset[disabled],[hidden]')) return false;
+    const st = stOpt || getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    if (el.checkVisibility) {
+      try {
+        if (!el.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true })) return false;
+      } catch (_) {}
+    }
+    if (el.getClientRects().length === 0) return false;
+    const tiAttr = el.getAttribute('tabindex');
+    if (tiAttr !== null) {
+      const tiVal = parseInt(tiAttr, 10);
+      return !isNaN(tiVal) && tiVal >= 0;
+    }
+    const tn = el.tagName.toLowerCase();
+    if (tn === 'a' || tn === 'area') return el.hasAttribute('href');
+    if (tn === 'button' || tn === 'select' || tn === 'textarea' || tn === 'summary') return true;
+    if (tn === 'input') return (el.getAttribute('type') || '').toLowerCase() !== 'hidden';
+    return !!el.isContentEditable;
+  };
+
+  // Exact WCAG 2.5.8 target-size pass across all visible tabbable interactive targets
+  const getTargetDest = (el) => {
+    const tn = el.tagName.toLowerCase();
+    if ((tn !== 'a' && tn !== 'area') || !el.hasAttribute('href')) return '';
+    const raw = (el.getAttribute('href') || '').trim();
+    if (!raw) return '';
+    try {
+      const u = new URL(raw, document.baseURI);
+      if (u.protocol === 'javascript:' || u.href.endsWith('#')) return '';
+      return u.href;
+    } catch (_) { return ''; }
+  };
+  const getLayerMeta = (el, st) => {
+    let inOverlay = false;
+    let maxZ = 0;
+    let isPositioned = st.position !== 'static';
+    let cur = el;
+    let hops = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && hops < 10) {
+      const cst = cur === el ? st : getComputedStyle(cur);
+      const pos = cst.position;
+      const rl = (cur.getAttribute('role') || '').toLowerCase();
+      if (pos === 'fixed' || pos === 'sticky' || rl === 'dialog' || rl === 'alertdialog' || cur.tagName === 'DIALOG') {
+        inOverlay = true;
+      }
+      if (pos !== 'static') {
+        const z = parseInt(cst.zIndex, 10);
+        if (!isNaN(z) && z > maxZ) maxZ = z;
+      }
+      cur = cur.parentElement;
+      hops++;
+    }
+    return { inOverlay, maxZ, isPositioned };
+  };
+  const rawTargets = document.querySelectorAll('a[href],button,input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="switch"]');
+  const targetBoxes = [];
+  let smallTapTargets = 0;
+  for (let i = 0; i < rawTargets.length && targetBoxes.length < 1200; i++) {
+    const t = rawTargets[i];
+    if (t.namespaceURI === 'http://www.w3.org/2000/svg' || t.tagName === 'AREA') continue;
+    if (t.disabled || t.getAttribute('aria-disabled') === 'true' || t.closest('[hidden],[aria-hidden="true"],[inert],fieldset[disabled]')) continue;
+    const st = getComputedStyle(t);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
+    const r = t.getBoundingClientRect();
+    if (r.width <= 2 || r.height <= 2 || r.right <= 0 || r.bottom <= 0) continue;
+    if (r.width < 48 || r.height < 48) smallTapTargets++;
+    if (!isActuallyFocusable(t, st)) continue;
+    if (isAncestorHiddenOrDimmed(t, false)) continue;
+    // Exact axe-core widgetNotInline: exclude inline/inline-block widgets inside text blocks (noLengthCompare: true, includeInlineBlock: true)
+    if (isInTextBlock(t, true, true)) continue;
+    const lm = getLayerMeta(t, st);
+    targetBoxes.push({
+      el: t, st, r,
+      cx: r.left + r.width / 2,
+      cy: r.top + r.height / 2,
+      dest: getTargetDest(t),
+      pe: st.pointerEvents || 'auto',
+      inOverlay: lm.inOverlay,
+      maxZ: lm.maxZ,
+      isPositioned: lm.isPositioned,
+      domIdx: i
+    });
+  }
+  const isVisuallyAbove = (topTb, botTb, ix, iy) => {
+    if (topTb.pe === 'none') return false;
+    if (ix >= 0 && ix < vw && iy >= 0 && iy < vh && document.elementsFromPoint) {
+      try {
+        const stack = document.elementsFromPoint(ix, iy);
+        let tIdx = -1, bIdx = -1;
+        for (let si = 0; si < stack.length; si++) {
+          const se = stack[si];
+          if (tIdx < 0 && (se === topTb.el || topTb.el.contains(se))) tIdx = si;
+          if (bIdx < 0 && (se === botTb.el || botTb.el.contains(se))) bIdx = si;
+          if (tIdx >= 0 && bIdx >= 0) break;
+        }
+        if (tIdx >= 0 && bIdx >= 0) return tIdx < bIdx;
+        if (tIdx >= 0 && bIdx < 0) return true;
+        return false;
+      } catch (_) {}
+    }
+    if (topTb.inOverlay !== botTb.inOverlay) return topTb.inOverlay;
+    if (topTb.maxZ !== botTb.maxZ) return topTb.maxZ > botTb.maxZ;
+    if (topTb.isPositioned !== botTb.isPositioned) return topTb.isPositioned;
+    return topTb.domIdx > botTb.domIdx;
+  };
+  const checkTargetStatus = (tb) => {
+    const { el, st, r, cx, cy } = tb;
+    if (r.width + 0.05 >= 240 && r.height + 0.05 >= 240) return 'pass';
+    // Skip multi-line inline targets and obscured/non-interactive targets (matching axe-core)
+    if (st.display === 'inline' && el.getClientRects().length > 1) return 'pass';
+    if (cx >= 0 && cy >= 0 && cx < vw && cy < vh && document.elementsFromPoint) {
+      try {
+        const hit = document.elementsFromPoint(cx, cy)[0];
+        if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) return 'pass';
+      } catch (_) {}
+    }
+    // Check unobscured dimensions against visually-above overlapping separate targets (exact axe-core filterByElmsOverlap)
+    let effW = r.width, effH = r.height;
+    for (let j = 0; j < targetBoxes.length; j++) {
+      const o = targetBoxes[j];
+      if (o.el === el || o.el.contains(el) || el.contains(o.el)) continue;
+      if (o.pe === 'none') continue;
+      if (tb.dest && o.dest && tb.dest === o.dest) continue;
+      if (rectsOverlap(r, o.r)) {
+        const ix = (Math.max(r.left, o.r.left) + Math.min(r.right, o.r.right)) / 2;
+        const iy = (Math.max(r.top, o.r.top) + Math.min(r.bottom, o.r.bottom)) / 2;
+        if (!isVisuallyAbove(o, tb, ix, iy)) continue;
+        // Fully obscured target is ignored (passes) per axe-core targetSizeEvaluate
+        if (o.r.left <= r.left + 0.5 && o.r.right >= r.right - 0.5 &&
+            o.r.top <= r.top + 0.5 && o.r.bottom >= r.bottom - 0.5) {
+          return 'pass';
+        }
+        const ox = Math.min(r.right, o.r.right) - Math.max(r.left, o.r.left);
+        const oy = Math.min(r.bottom, o.r.bottom) - Math.max(r.top, o.r.top);
+        if (ox >= r.width * 0.5 && oy > 0 && oy < r.height) {
+          effH = Math.min(effH, Math.max(o.r.top - r.top, r.bottom - o.r.bottom));
+        } else if (oy >= r.height * 0.5 && ox > 0 && ox < r.width) {
+          effW = Math.min(effW, Math.max(o.r.left - r.left, r.right - o.r.right));
+        }
+      }
+    }
+    if (effW + 0.05 >= 24 && effH + 0.05 >= 24) return 'pass';
+    // Exact axe-core targetOffsetEvaluate (_getOffset): both center-to-box AND center-to-center for undersized neighbors
+    for (let j = 0; j < targetBoxes.length; j++) {
+      const o = targetBoxes[j];
+      if (o.el === el || o.el.contains(el) || el.contains(o.el)) continue;
+      if (o.pe === 'none') continue;
+      if (tb.dest && o.dest && tb.dest === o.dest) continue;
+      if (tb.inOverlay && !o.inOverlay) continue;
+      // When a full-card background link encloses tb from behind, tb's higher-z container cuts out o's clickable area (axe-core getTargetRects)
+      if (o.r.left <= r.left + 0.5 && o.r.right >= r.right - 0.5 &&
+          o.r.top <= r.top + 0.5 && o.r.bottom >= r.bottom - 0.5 &&
+          isVisuallyAbove(tb, o, cx, cy)) {
+        const peParent = el.parentElement;
+        if (peParent && getComputedStyle(peParent).pointerEvents !== 'none') {
+          const ppr = peParent.getBoundingClientRect();
+          if (ppr.width + 0.05 >= 24 && ppr.height + 0.05 >= 24) continue;
+        }
+      }
+      const nx = Math.max(o.r.left, Math.min(cx, o.r.right));
+      const ny = Math.max(o.r.top, Math.min(cy, o.r.bottom));
+      let minDist = Math.hypot(cx - nx, cy - ny);
+      const oHasMinSize = (o.r.width + 0.05 >= 24) && (o.r.height + 0.05 >= 24);
+      if (!oHasMinSize) {
+        const centerDist = Math.hypot(cx - o.cx, cy - o.cy) - 12;
+        minDist = Math.max(0, Math.min(minDist, centerDist));
+      }
+      const offsetDiam = (Math.round(minDist * 10) / 10) * 2;
+      if (offsetDiam + 0.05 < 24) return 'fail';
+    }
+    return 'pass';
+  };
+
+  const elements = [];
+  const makeElem = (tag, id, role, name, attrs, extras) => Object.assign({
+    tag,
+    id: id || '',
+    role: role || '',
+    name: (name || '').slice(0, 80),
+    ariaHidden: false,
+    focusable: false,
+    tabindex: 0,
+    hasTabindex: false,
+    fgRgb: 0,
+    bgRgb: 0,
+    hasColors: false,
+    fontSizePx: 0,
+    isBold: false,
+    widthPx: 0,
+    heightPx: 0,
+    attrs: attrs || []
+  }, extras || {});
+
+  // 1. Emit image-alt summary/failures (matches axe-core visibility & role exclusions)
+  if (!imgAltApplicable) {
+    elements.push(makeElem('img', '', '', '', [{ name: '_pharos_img_alt', value: 'na' }]));
+  } else if (imgAltFails.length === 0) {
+    elements.push(makeElem('img', '', '', '', [{ name: '_pharos_img_alt', value: 'pass' }]));
+  } else {
+    for (let ii = 0; ii < imgAltFails.length; ii++) {
+      elements.push(makeElem('img', '', '', imgAltFails[ii], [{ name: '_pharos_img_alt', value: 'fail' }]));
+    }
+  }
+
+  // 2. Fast full-page WCAG 2.1 color-contrast pass via TreeWalker(SHOW_TEXT) across up to 2500 text elements
+  let textNodes = 0, smallTextNodes = 0;
+  {
+    const seenContrastEls = new Set();
+    const contrastFails = [];
+    let contrastApplicable = false;
+    const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TITLE', 'OPTION', 'TEXTAREA', 'INPUT', 'SELECT']);
+    if (document.body) {
+      const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = tw.nextNode()) && seenContrastEls.size < 2500) {
+        const rawTxt = (node.textContent || '').trim();
+        if (!rawTxt) continue;
+        const el = node.parentElement;
+        if (!el || seenContrastEls.has(el)) continue;
+        seenContrastEls.add(el);
+        if (skipTags.has(el.tagName) || el.closest('svg')) continue;
+        if (el.disabled || el.closest('[disabled],[aria-disabled="true"],[hidden],[inert]')) continue;
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden') continue;
+        if (parseFloat(st.opacity) < 0.99) continue;
+        if (isAncestorHiddenOrDimmed(el, true)) continue;
+        const fs = parseFloat(st.fontSize) || 16;
+        if (fs < 4) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 2 || r.height <= 2 || r.right <= 0 || r.bottom <= 0) continue;
+        textNodes++;
+        if (fs < 12) smallTextNodes++;
+        const isClippedHidden = (st.overflow === 'hidden' && (r.width <= 4 || r.height <= 4)) ||
+          (st.clip && st.clip !== 'auto') || (st.clipPath && st.clipPath !== 'none') ||
+          parseFloat(st.textIndent || '0') < -500;
+        if (isClippedHidden) continue;
+        if (hasStrongTextShadow(st.textShadow)) continue;
+        // Skip Private Use Area icon-font-only glyphs
+        if (!/[a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF\u3040-\u9FFF]/.test(rawTxt)) continue;
+        const rawFg = parseRgba(st.color);
+        if (!rawFg || rawFg.a <= 0.01) continue;
+        const bgObj = effectiveBgObj(el, r);
+        if (!bgObj) continue;
+        const effFg = rawFg.a < 0.999 ? blendOver(rawFg, bgObj) : rawFg;
+        const ratio = rgbContrast(effFg, bgObj);
+        const fw = parseInt(st.fontWeight, 10) || 400;
+        const isLarge = fs >= 24 || (fw >= 700 && fs >= 18.66);
+        const minRatio = isLarge ? 3.0 : 4.5;
+        contrastApplicable = true;
+        if (ratio < minRatio && contrastFails.length < 15) {
+          contrastFails.push(makeElem(
+            el.tagName.toLowerCase(),
+            el.id || '',
+            el.getAttribute('role') || '',
+            rawTxt.slice(0, 60),
+            [{ name: '_pharos_contrast_check', value: 'fail' }],
+            {
+              fgRgb: packRgb(effFg),
+              bgRgb: packRgb(bgObj),
+              hasColors: true,
+              fontSizePx: fs,
+              isBold: fw >= 700,
+              widthPx: r.width,
+              heightPx: r.height
+            }
+          ));
+        }
+      }
+    }
+    for (let ci = 0; ci < contrastFails.length; ci++) elements.push(contrastFails[ci]);
+    if (contrastApplicable && contrastFails.length === 0) {
+      elements.push(makeElem('span', '', '', '', [{ name: '_pharos_contrast_check', value: 'pass' }]));
+    }
+  }
+
+  // 3. Emit target-size findings/sentinel (including partially obscured >=24px targets)
+  {
+    let targetFails = 0;
+    for (let j = 0; j < targetBoxes.length; j++) {
+      const tb = targetBoxes[j];
+      if (checkTargetStatus(tb) === 'fail') {
+        targetFails++;
+        if (targetFails <= 10) {
+          elements.push(makeElem(
+            tb.el.tagName.toLowerCase(),
+            tb.el.id || '',
+            tb.el.getAttribute('role') || '',
+            (tb.el.innerText || tb.el.getAttribute('aria-label') || '').trim().slice(0, 40),
+            [{ name: '_pharos_target_check', value: 'fail' }],
+            { focusable: true, widthPx: tb.r.width, heightPx: tb.r.height }
+          ));
+        }
+      }
+    }
+    if (targetBoxes.length > 0 && targetFails === 0) {
+      elements.push(makeElem('a', '', '', '', [{ name: '_pharos_target_check', value: 'pass' }]));
+    }
+  }
+
+  // 4. Exact axe-core link-in-text-block pass across ALL visible inline links
+  {
+    let seenInlineLink = false;
+    let foundInlineFail = false;
+    const allInlineLinks = document.querySelectorAll('a[href],[role="link"]');
+    for (let pi = 0; pi < allInlineLinks.length && pi < 800; pi++) {
+      const a = allInlineLinks[pi];
+      if (!isVisibleEl(a)) continue;
+      const ast = getComputedStyle(a);
+      const stv = evalInlineLink(a, ast);
+      if (!stv) continue;
+      seenInlineLink = true;
+      if (stv === 'fail') {
+        foundInlineFail = true;
+        elements.push(makeElem(
+          'a', a.id || '', a.getAttribute('role') || '',
+          (a.innerText || a.textContent || '').trim().slice(0, 60),
+          [{ name: '_pharos_inline_link', value: 'fail' }],
+          { focusable: true }
+        ));
+        break;
+      }
+    }
+    if (seenInlineLink && !foundInlineFail) {
+      elements.push(makeElem('a', '', '', '', [{ name: '_pharos_inline_link', value: 'pass' }]));
+    }
+  }
+
+  // 5. Exact axe-core skip-link pass (a[href^="#"], a[href^="/#"] before first page link AND geometrically offscreen)
+  {
+    const isSamePageFragment = (a) => {
+      const h = (a.getAttribute('href') || '').trim();
+      if (!h || h === '#' || h === '/#') return false;
+      if (h.startsWith('#') || h.startsWith('/#')) return true;
+      try {
+        const u = new URL(h, location.href);
+        return u.origin === location.origin && u.pathname === location.pathname && u.search === location.search && u.hash.length > 1;
+      } catch (_) { return false; }
+    };
+    const isAxeOffscreen = (el) => {
+      const r = el.getBoundingClientRect();
+      if ((r.top === 0 && r.bottom === 0) || (r.left === 0 && r.right === 0)) return false;
+      if (r.bottom <= 0) return true;
+      const dir = getComputedStyle(document.body || document.documentElement).direction || 'ltr';
+      const docW = Math.max(document.documentElement.scrollWidth || 0, vw);
+      if (dir === 'ltr' && r.right <= 0) return true;
+      if (r.left >= docW) return true;
+      return false;
+    };
+    let firstPageLink = null;
+    const pageAnchors = document.querySelectorAll('a[href]:not([href^="javascript:"])');
+    for (let ai = 0; ai < pageAnchors.length && ai < 50; ai++) {
+      if (!isSamePageFragment(pageAnchors[ai])) { firstPageLink = pageAnchors[ai]; break; }
+    }
+    const skipCandidates = document.querySelectorAll('a[href^="#"], a[href^="/#"]');
+    for (let si = 0; si < skipCandidates.length && si < 15; si++) {
+      const a = skipCandidates[si];
+      const h = (a.getAttribute('href') || '').trim();
+      if (h === '#' || h === '/#') continue;
+      if (a.closest('[hidden],[aria-hidden="true"]')) continue;
+      const ast = getComputedStyle(a);
+      if (ast.display === 'none' || ast.visibility === 'hidden') continue;
+      if (firstPageLink && !(a.compareDocumentPosition(firstPageLink) & 4)) continue;
+      if (!isAxeOffscreen(a)) continue;
+      const frag = h.startsWith('/#') ? h.slice(2) : h.slice(1);
+      const tgt = frag ? (document.getElementById(frag) || document.querySelector('[name="' + CSS.escape(frag) + '"]')) : null;
+      elements.push(makeElem(
+        'a', a.id || '', a.getAttribute('role') || '', resolveAccName(a),
+        [{ name: '_pharos_skip_link', value: tgt ? 'pass' : 'fail' }],
+        { focusable: true }
+      ));
+      break;
+    }
+  }
+
+  // 6. Dedicated ARIA / Widget / Interactive / Structural Audit Pass (uncapped for roles/dialogs/buttons/presentation/tabindex/lang)
+  const implicitRoleOf = (el) => {
+    const tn = el.tagName.toLowerCase();
+    if (tn === 'ul' || tn === 'ol' || tn === 'menu') return 'list';
+    if (tn === 'li') return 'listitem';
+    if (tn === 'table') return 'table';
+    if (tn === 'tr') return 'row';
+    if (tn === 'td') return 'cell';
+    if (tn === 'th') return 'columnheader';
+    if (tn === 'thead' || tn === 'tbody' || tn === 'tfoot') return 'rowgroup';
+    if (tn === 'option') return 'option';
+    if (tn === 'optgroup') return 'group';
+    if (tn === 'button') return 'button';
+    if (tn === 'a' && el.hasAttribute('href')) return 'link';
+    if (tn === 'article') return 'article';
+    if (tn === 'img') return 'img';
+    if (tn === 'select') return (el.multiple || (el.size && el.size > 1)) ? 'listbox' : 'combobox';
+    if (tn === 'textarea') return 'textbox';
+    if (tn === 'input') {
+      const tp = (el.getAttribute('type') || 'text').toLowerCase();
+      if (tp === 'radio') return 'radio';
+      if (tp === 'checkbox') return 'checkbox';
+      if (tp === 'button' || tp === 'submit' || tp === 'reset') return 'button';
+      if (tp === 'search') return 'searchbox';
+      if (tp === 'range') return 'slider';
+      if (tp === 'number') return 'spinbutton';
+      return 'textbox';
+    }
+    return '';
+  };
+  const explicitOrImplicitRole = (el) => {
+    const r = (el.getAttribute('role') || '').trim().toLowerCase().split(/\s+/)[0] || '';
+    if (r) return r;
+    return implicitRoleOf(el);
+  };
+  const rolesReqChildren = new Set(['list', 'listbox', 'menu', 'menubar', 'tablist', 'table', 'grid', 'treegrid', 'rowgroup', 'row', 'tree', 'feed']);
+  const rolesReqParent = new Set(['listitem', 'option', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'row', 'cell', 'columnheader', 'rowheader', 'gridcell', 'rowgroup', 'treeitem']);
+  const transparentTags = new Set(['div', 'span', 'p', 'section', 'form', 'label', 'header', 'footer', 'nav', 'aside', 'main', 'fieldset']);
+
+  const collectOwnedChildRoles = (rootEl, parentRole) => {
+    const roles = new Set();
+    const unallowed = new Set();
+    const strictMap = {
+      menu: new Set(['menuitem', 'menuitemcheckbox', 'menuitemradio', 'group']),
+      menubar: new Set(['menuitem', 'menuitemcheckbox', 'menuitemradio', 'group']),
+      tablist: new Set(['tab']),
+      listbox: new Set(['option', 'group']),
+      radiogroup: new Set(['radio'])
+    };
+    const strictAllowed = strictMap[parentRole] || null;
+    let hasVisibleContent = false;
+    const visitKids = (parent, depth) => {
+      if (!parent || depth > 6 || roles.size >= 16) return;
+      const kids = Array.from(parent.children);
+      const owns = (parent.getAttribute('aria-owns') || '').trim();
+      if (owns) {
+        for (const oid of owns.split(/\s+/)) {
+          const oe = document.getElementById(oid);
+          if (oe && !kids.includes(oe)) kids.push(oe);
+        }
+      }
+      for (let ki = 0; ki < kids.length; ki++) {
+        const k = kids[ki];
+        const kt = k.tagName.toLowerCase();
+        if (kt === 'script' || kt === 'style' || kt === 'template' || kt === 'noscript') continue;
+        if (k.hasAttribute('hidden') || k.getAttribute('aria-hidden') === 'true') continue;
+        const kst = getComputedStyle(k);
+        if (kst.display === 'none' || kst.visibility === 'hidden') continue;
+        const kr = explicitOrImplicitRole(k);
+        if (kr === 'none' || kr === 'presentation' || kr === '' || kr === 'generic') {
+          if ((k.textContent || '').trim().length > 0) hasVisibleContent = true;
+          visitKids(k, depth + 1);
+        } else {
+          hasVisibleContent = true;
+          roles.add(kr);
+          if (strictAllowed && !strictAllowed.has(kr)) {
+            // Note: native <li> without role inside <ul role="menubar"> acts as wrapper if its child is a menuitem; only flag non-wrapper widget/interactive roles
+            if (kr === 'textbox' || kr === 'searchbox' || kr === 'button' || kr === 'combobox' || kr === 'checkbox' || kr === 'radio' || kr === 'slider' || kr === 'spinbutton') {
+              unallowed.add(kr);
+            }
+          }
+          // Groups/rowgroups can wrap required children; transparent containers inside also allowed
+          if (kr === 'group' || kr === 'rowgroup' || kr === 'listitem' || transparentTags.has(kt)) {
+            visitKids(k, depth + 1);
+          }
+        }
+      }
+    };
+    visitKids(rootEl, 0);
+    return { roles: Array.from(roles), unallowed: Array.from(unallowed), hasVisibleContent };
+  };
+
+  const rolesAllowingGroupParent = new Set(['listitem', 'option', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'treeitem']);
+  const collectAncestorRoles = (el, elRole) => {
+    const roles = [];
+    const allowsGroup = rolesAllowingGroupParent.has(elRole);
+    let cur = el.parentElement;
+    let hops = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && hops < 10) {
+      const r = explicitOrImplicitRole(cur);
+      if (r && r !== 'none' && r !== 'presentation' && r !== 'generic') {
+        roles.push(r);
+        // Per axe-core getMissingContext: stop at FIRST non-presentational semantic ancestor (unless group is allowed)
+        if (!(r === 'group' && allowsGroup)) break;
+      }
+      cur = cur.parentElement;
+      hops++;
+    }
+    if (el.id) {
+      try {
+        const owner = document.querySelector('[aria-owns~="' + CSS.escape(el.id) + '"]');
+        if (owner) {
+          const or = explicitOrImplicitRole(owner);
+          if (or && or !== 'none' && or !== 'presentation') roles.push(or);
+        }
+      } catch (_) {}
+    }
+    return roles;
+  };
+
+  // 6a. Exact aria-hidden-focus pass across all [aria-hidden="true"] roots
+  {
+    const ahEls = document.querySelectorAll('[aria-hidden="true"]');
+    let ahApplicable = false;
+    let ahFails = 0;
+    for (let i = 0; i < ahEls.length && i < 200; i++) {
+      const el = ahEls[i];
+      if (el === document.body || el === document.documentElement) continue;
+      if (el.parentElement && el.parentElement.closest('[aria-hidden="true"]')) continue;
+      if (el.closest('[hidden],[inert]')) continue;
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
+      if (!isRenderedTree(el) || el.getClientRects().length === 0) continue;
+      const r = el.getBoundingClientRect();
+      if ((st.overflow === 'hidden' || st.overflowY === 'hidden' || st.overflowX === 'hidden') && (r.width === 0 || r.height === 0)) continue;
+      ahApplicable = true;
+      let badEl = null;
+      if (isActuallyFocusable(el, st)) {
+        badEl = el;
+      } else {
+        const fkids = el.querySelectorAll('a[href],button,input:not([type="hidden"]),select,textarea,summary,[tabindex],[contenteditable]');
+        for (let fi = 0; fi < fkids.length; fi++) {
+          if (isActuallyFocusable(fkids[fi])) { badEl = fkids[fi]; break; }
+        }
+      }
+      if (badEl && ahFails < 10) {
+        ahFails++;
+        elements.push(makeElem(
+          badEl.tagName.toLowerCase(), badEl.id || '', badEl.getAttribute('role') || '', '',
+          [{ name: '_pharos_aria_hidden_focus', value: 'fail' }],
+          { ariaHidden: true, focusable: true }
+        ));
+      }
+    }
+    if (ahApplicable && ahFails === 0) {
+      elements.push(makeElem('div', '', '', '', [{ name: '_pharos_aria_hidden_focus', value: 'pass' }], { ariaHidden: true }));
+    }
+  }
+
+  // 6b. High-signal ARIA / widgets / frames / buttons / presentation / dialog / tabindex / lang / accesskey / autocomplete
+  // Two priority passes so [role] (dialog/presentation/tablist), frames, tabindex, lang, and unnamed buttons are NEVER starved by hundreds of [aria-label] elements
+  {
+    const pushed = new Set();
+    const idrefAttrs = ['aria-controls', 'aria-owns', 'aria-activedescendant', 'aria-flowto', 'aria-details'];
+    let emitted = 0;
+    const emitWidget = (el) => {
+      if (pushed.has(el) || emitted >= 520) return;
+      const tag = el.tagName.toLowerCase();
+      if (el.closest('[hidden]')) return;
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') return;
+      if (!isRenderedTree(el)) return;
+      const isAriaHidden = el.getAttribute('aria-hidden') === 'true' || !!el.closest('[aria-hidden="true"]');
+      if (isAriaHidden) return;
+      const r = el.getBoundingClientRect();
+      const roleRaw = (el.getAttribute('role') || '').trim();
+      const roleLow = roleRaw.toLowerCase().split(/\s+/)[0] || '';
+      const isFrame = tag === 'iframe' || tag === 'frame';
+      const isDialog = roleLow === 'dialog' || roleLow === 'alertdialog';
+      const isPres = roleLow === 'presentation' || roleLow === 'none';
+      const isBtn = tag === 'button' || roleLow === 'button';
+      if (isFrame) {
+        // Per axe-core frame-title: do NOT exclude 0x0 iframes (only display:none, visibility:hidden, aria-hidden, tabindex<0, role=presentation/none)
+        const ti = el.getAttribute('tabindex');
+        if (ti !== null && parseInt(ti, 10) < 0) return;
+        if (isPres) return;
+      } else if (isBtn) {
+        if (parseFloat(st.opacity) === 0 || (r.width === 0 && r.height === 0)) return;
+      } else if (!isDialog && !isPres && !el.hasAttribute('tabindex') && !el.hasAttribute('lang') && !el.hasAttribute('accesskey') && !el.hasAttribute('autocomplete')) {
+        if (r.width === 0 && r.height === 0) return;
+      }
+      if (isPres && r.width > 0 && r.height > 0) {
+        const chromTags = new Set(['img','canvas','dl','embed','iframe','label','meter','svg','h1','h2','h3','h4','h5','h6','nav','main','header','footer','aside','article','form','hr','dialog','details','summary','figure','fieldset','dd','dt','dfn','math','optgroup','output','progress','search','area']);
+        if (implicitRoleOf(el) !== '' || chromTags.has(tag)) {
+          presConflictApplicable = true;
+          let hasGlob = false;
+          for (let ai = 0; ai < el.attributes.length; ai++) {
+            if (globalAriaSet.has(el.attributes[ai].name.toLowerCase())) { hasGlob = true; break; }
+          }
+          if ((isActuallyFocusable(el, st) || hasGlob) && presConflictFails.length < 5) {
+            presConflictFails.push({ tag, id: el.id || '', role: roleLow });
+          }
+        }
+      }
+      pushed.add(el);
+      const ti = el.getAttribute('tabindex');
+      const attrs = [];
+      for (let ai = 0; ai < el.attributes.length; ai++) {
+        const a = el.attributes[ai];
+        const an = a.name.toLowerCase();
+        if (an.startsWith('aria-') || an === 'role' || an === 'type' || an === 'lang' || an === 'accesskey' || an === 'autocomplete') {
+          attrs.push({ name: an, value: (a.value || '').slice(0, 80) });
+        }
+      }
+      // Check IDREF / IDREFS existence for aria-valid-attr-value (matching axe-core)
+      const expandedVal = (el.getAttribute('aria-expanded') || '').trim().toLowerCase();
+      const selectedVal = (el.getAttribute('aria-selected') || '').trim().toLowerCase();
+      for (let ii = 0; ii < idrefAttrs.length; ii++) {
+        const an = idrefAttrs[ii];
+        if (!el.hasAttribute(an)) continue;
+        if (an === 'aria-controls' && (expandedVal === 'false' || selectedVal === 'false')) continue;
+        const av = (el.getAttribute(an) || '').trim();
+        if (!av) continue;
+        const toks = av.split(/\s+/);
+        const root = el.getRootNode ? el.getRootNode() : document;
+        let missing = false;
+        for (let ti2 = 0; ti2 < toks.length; ti2++) {
+          const ref = (root && root.getElementById ? root.getElementById(toks[ti2]) : null) || document.getElementById(toks[ti2]);
+          if (!ref) { missing = true; break; }
+        }
+        if (missing) {
+          attrs.push({ name: '_pharos_invalid_idref', value: an + '="' + av.slice(0, 60) + '"' });
+        }
+      }
+      if (rolesReqChildren.has(roleLow)) {
+        const { roles: childRoles, unallowed, hasVisibleContent } = collectOwnedChildRoles(el, roleLow);
+        if (childRoles.length > 0) {
+          attrs.push({ name: '_pharos_child_roles', value: childRoles.join(',') });
+        }
+        if (unallowed.length > 0) {
+          attrs.push({ name: '_pharos_unallowed_child_roles', value: unallowed.join(',') });
+        }
+        if (el.getAttribute('aria-busy') === 'true' || !hasVisibleContent) {
+          attrs.push({ name: '_pharos_aria_children_ok', value: 'true' });
+        }
+      }
+      if (rolesReqParent.has(roleLow)) {
+        const ancRoles = collectAncestorRoles(el, roleLow);
+        if (ancRoles.length > 0) {
+          attrs.push({ name: '_pharos_ancestor_roles', value: ancRoles.join(',') });
+          attrs.push({ name: '_pharos_parent_role', value: ancRoles[0] });
+        } else if (el.parentElement) {
+          attrs.push({ name: '_pharos_parent_tag', value: el.parentElement.tagName.toLowerCase() });
+        }
+      }
+      if (el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby')) {
+        const subTxt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        attrs.push({ name: '_pharos_has_text', value: subTxt.length > 0 ? 'true' : 'false' });
+        const inWidget = !!(el.parentElement && el.parentElement.closest('a[href],button,input,select,textarea,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="switch"],[role="combobox"],[role="listbox"],[role="slider"],[role="spinbutton"],[role="textbox"],[role="searchbox"]'));
+        if (inWidget) attrs.push({ name: '_pharos_in_widget', value: 'true' });
+      }
+      if (tag === 'a' && el.hasAttribute('href')) {
+        attrs.push({ name: '_pharos_has_href', value: 'true' });
+      }
+      const focusable = isActuallyFocusable(el, st);
+      emitted++;
+      elements.push(makeElem(
+        tag, el.id || '', roleLow, resolveAccName(el), attrs,
+        {
+          ariaHidden: false,
+          focusable,
+          tabindex: ti !== null ? (parseInt(ti, 10) || 0) : 0,
+          hasTabindex: ti !== null,
+          widthPx: r.width,
+          heightPx: r.height
+        }
+      ));
+    };
+
+    // Priority 1: explicit [role], frames, objects, accesskey, autocomplete, lang, tabindex
+    const prio1 = document.querySelectorAll('[role],iframe,frame,object,[accesskey],[autocomplete],[lang]:not(html),[tabindex]');
+    for (let i = 0; i < prio1.length && emitted < 280; i++) emitWidget(prio1[i]);
+    // Priority 2: all <button> elements including Shadow DOM (unnamed buttons first so deep icon buttons are never missed)
+    const allBtns = queryAllDeep(document, 'button', 200);
+    const namedBtns = [];
+    for (let i = 0; i < allBtns.length; i++) {
+      const b = allBtns[i];
+      if (pushed.has(b)) continue;
+      if (!resolveAccName(b)) { emitWidget(b); } else if (namedBtns.length < 20) { namedBtns.push(b); }
+    }
+    for (let i = 0; i < namedBtns.length && emitted < 340; i++) emitWidget(namedBtns[i]);
+    // Priority 3: remaining ARIA attribute holders (including aria-controls IDREFs and span[aria-label])
+    const prio3 = document.querySelectorAll('[aria-controls],[aria-owns],[aria-activedescendant],[aria-label],[aria-labelledby],[aria-describedby],[aria-expanded],[aria-checked],[aria-selected],[aria-pressed],[aria-current],[aria-invalid],[aria-required],[aria-disabled],[aria-modal],[aria-live],[aria-haspopup],[aria-level],[aria-valuenow]');
+    for (let i = 0; i < prio3.length && emitted < 520; i++) emitWidget(prio3[i]);
+    // Emit presentation-role-conflict probe result (use synthetic tag `_pres` so it never collides with button-name/image-alt)
+    if (!presConflictApplicable) {
+      elements.push(makeElem('_pres', '', '', '', [{ name: '_pharos_pres_conflict', value: 'na' }]));
+    } else if (presConflictFails.length === 0) {
+      elements.push(makeElem('_pres', '', '', '', [{ name: '_pharos_pres_conflict', value: 'pass' }]));
+    } else {
+      for (let pi = 0; pi < presConflictFails.length; pi++) {
+        const pf = presConflictFails[pi];
+        elements.push(makeElem('_pres', pf.id, '', '<' + pf.tag + ' role="' + pf.role + '">', [{ name: '_pharos_pres_conflict', value: 'fail' }]));
+      }
+    }
+  }
+
+  // 6c. Compact, uncapped structural checks for list, listitem, dl, dt/dd, table/td[headers]
+  {
+    // Lists (ul, ol)
+    const lists = document.querySelectorAll('ul,ol');
+    let listApp = false, listFails = 0;
+    for (let i = 0; i < lists.length && i < 400; i++) {
+      const el = lists[i];
+      if (!isVisibleEl(el)) continue;
+      const rl = (el.getAttribute('role') || '').trim().toLowerCase();
+      if (rl && rl !== 'list') continue;
+      listApp = true;
+      const badKids = [];
+      for (let ci = 0; ci < el.children.length; ci++) {
+        const ch = el.children[ci];
+        const ct = ch.tagName.toLowerCase();
+        if (ct === 'script' || ct === 'template') continue;
+        if (ch.hasAttribute('hidden') || ch.getAttribute('aria-hidden') === 'true') continue;
+        const cst = getComputedStyle(ch);
+        if (cst.display === 'none' || cst.visibility === 'hidden') continue;
+        if (ct !== 'li') {
+          badKids.push(ct);
+        } else {
+          const cr = (ch.getAttribute('role') || '').trim().toLowerCase();
+          if (cr && cr !== 'listitem' && cr !== 'presentation' && cr !== 'none') {
+            badKids.push('li[role=' + cr + ']');
+          }
+        }
+      }
+      if (badKids.length > 0 && listFails < 10) {
+        listFails++;
+        elements.push(makeElem(el.tagName.toLowerCase(), el.id || '', '', '', [
+          { name: '_pharos_child_tags', value: badKids.slice(0, 10).join(',') }
+        ]));
+      }
+    }
+    if (listApp && listFails === 0) {
+      elements.push(makeElem('ul', '', '', '', [{ name: '_pharos_child_tags', value: 'li' }]));
+    }
+
+    // List items (li without explicit overriding role)
+    const lis = document.querySelectorAll('li');
+    let liApp = false, liFails = 0;
+    for (let i = 0; i < lis.length && i < 600; i++) {
+      const el = lis[i];
+      if (!isVisibleEl(el)) continue;
+      const rl = (el.getAttribute('role') || '').trim().toLowerCase();
+      if (rl && rl !== 'listitem') continue;
+      liApp = true;
+      const p = el.parentElement;
+      const pt = p ? p.tagName.toLowerCase() : '';
+      const pr = p ? (p.getAttribute('role') || '').trim().toLowerCase() : '';
+      const ok = pr === 'list' || (!pr && (pt === 'ul' || pt === 'ol' || pt === 'menu'));
+      if (!ok && liFails < 10) {
+        liFails++;
+        const la = [{ name: '_pharos_parent_tag', value: pt }];
+        if (pr) la.push({ name: '_pharos_parent_role', value: pr });
+        elements.push(makeElem('li', el.id || '', '', '', la));
+      }
+    }
+    if (liApp && liFails === 0) {
+      elements.push(makeElem('li', '', '', '', [{ name: '_pharos_parent_tag', value: 'ul' }]));
+    }
+
+    // Definition lists (dl, dt, dd)
+    const dls = document.querySelectorAll('dl');
+    let dlApp = false, dlFails = 0;
+    for (let i = 0; i < dls.length && i < 100; i++) {
+      const el = dls[i];
+      if (!isVisibleEl(el)) continue;
+      dlApp = true;
+      const kids = [];
+      for (let ci = 0; ci < el.children.length && kids.length < 20; ci++) {
+        const ct = el.children[ci].tagName.toLowerCase();
+        if (ct !== 'dt' && ct !== 'dd' && ct !== 'div' && ct !== 'script' && ct !== 'template') kids.push(ct);
+      }
+      if (kids.length > 0 && dlFails < 5) {
+        dlFails++;
+        elements.push(makeElem('dl', el.id || '', '', '', [{ name: '_pharos_child_tags', value: kids.join(',') }]));
+      }
+    }
+    if (dlApp && dlFails === 0) {
+      elements.push(makeElem('dl', '', '', '', [{ name: '_pharos_child_tags', value: 'dt,dd' }]));
+    }
+    const ditems = document.querySelectorAll('dt,dd');
+    let diApp = false, diFails = 0;
+    for (let i = 0; i < ditems.length && i < 150; i++) {
+      const el = ditems[i];
+      if (!isVisibleEl(el)) continue;
+      diApp = true;
+      if (!el.closest('dl') && diFails < 5) {
+        diFails++;
+        elements.push(makeElem(el.tagName.toLowerCase(), el.id || '', '', '', [
+          { name: '_pharos_parent_tag', value: el.parentElement ? el.parentElement.tagName.toLowerCase() : '' }
+        ]));
+      }
+    }
+    if (diApp && diFails === 0) {
+      elements.push(makeElem('dt', '', '', '', [{ name: '_pharos_parent_tag', value: 'dl' }, { name: '_pharos_valid_dl_parent', value: 'true' }]));
+    }
+
+    // Tables (table, td[headers] — skip presentational layout tables)
+    const tables = document.querySelectorAll('table');
+    let tblApp = false;
+    for (let i = 0; i < tables.length && i < 50; i++) {
+      const tr = (tables[i].getAttribute('role') || '').trim().toLowerCase();
+      if (tr === 'presentation' || tr === 'none') continue;
+      if (isVisibleEl(tables[i])) { tblApp = true; break; }
+    }
+    if (tblApp) {
+      elements.push(makeElem('table', '', '', '', []));
+      const hTds = document.querySelectorAll('td[headers]');
+      for (let i = 0; i < hTds.length && i < 30; i++) {
+        const td = hTds[i];
+        if (!isVisibleEl(td)) continue;
+        const tbl = td.closest('table');
+        const validIds = tbl ? Array.from(tbl.querySelectorAll('th[id],td[id]')).map(c => c.id).filter(Boolean).slice(0, 60) : [];
+        elements.push(makeElem('td', td.id || '', '', '', [
+          { name: 'headers', value: (td.getAttribute('headers') || '').slice(0, 80) },
+          { name: '_pharos_table_cell_ids', value: validIds.join(',') }
+        ]));
+      }
+    }
+  }
+
+  let fontFaceWithoutDisplay = 0;
+  try {
+    for (const sheet of document.styleSheets) {
+      try {
+        for (const rule of sheet.cssRules || []) {
+          if (rule.type === 5 && !rule.style.getPropertyValue('font-display')) fontFaceWithoutDisplay++;
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+
+  const ph = window.__pharos || { fcpMs: 0, lcpMs: 0, lcpSelector: '', lcpUrl: '', longTasks: [], layoutShifts: [], consoleErrors: [], deprecations: [] };
+  const paintFcp = performance.getEntriesByName('first-contentful-paint')[0];
+  const fcpMs = ph.fcpMs || (paintFcp ? paintFcp.startTime : 0);
+  const nav = performance.getEntriesByType('navigation')[0];
+  const blockingScriptUrls = new Set();
+  const blockingCssUrls = new Set();
+  for (const s of document.querySelectorAll('head script[src]')) {
+    if (!s.async && !s.defer && (s.getAttribute('type') || '').toLowerCase() !== 'module') {
+      try { blockingScriptUrls.add(new URL(s.getAttribute('src'), location.href).href); } catch (_) {}
+    }
+  }
+  for (const l of document.querySelectorAll('head link[rel="stylesheet" i][href]')) {
+    const media = (l.getAttribute('media') || '').trim();
+    const mediaLow = media.toLowerCase();
+    const mediaActive = !media || mediaLow === 'all' || (window.matchMedia ? window.matchMedia(media).matches : mediaLow !== 'print');
+    if (!l.disabled && mediaLow !== 'print' && mediaActive) {
+      try { blockingCssUrls.add(new URL(l.getAttribute('href'), location.href).href); } catch (_) {}
+    }
+  }
+  const docHtmlLen = htmlEl ? htmlEl.outerHTML.length : 0;
+  const resources = [];
+  if (nav) {
+    const docReqStart = nav.requestStart || 0;
+    const docSrvMs = Math.max(0, (nav.responseStart || 0) - docReqStart);
+    const docEndMs = Math.max(docSrvMs, (nav.responseEnd || 0) - docReqStart);
+    resources.push({
+      name: location.href,
+      initiatorType: 'document',
+      nextHopProtocol: nav.nextHopProtocol || '',
+      startTime: 0,
+      responseStart: docSrvMs,
+      responseEnd: docEndMs,
+      transferSize: nav.transferSize || Math.max(1024, Math.round(docHtmlLen * 0.35)),
+      decodedBodySize: nav.decodedBodySize || docHtmlLen,
+      responseStatus: nav.responseStatus || 200,
+      isRenderBlocking: true,
+      initiatorUrl: ''
+    });
+  }
+  const imgPxByUrl = new Map();
+  for (let ii = 0; ii < images.length; ii++) {
+    const im = images[ii];
+    if (im.src && im.naturalWidth > 0 && im.naturalHeight > 0) {
+      imgPxByUrl.set(im.src, im.naturalWidth * im.naturalHeight);
+    }
+  }
+  const rawRes = performance.getEntriesByType('resource').slice(0, 300);
+  for (let i = 0; i < rawRes.length; i++) {
+    const r = rawRes[i];
+    const rUrl = r.name || '';
+    const rUrlLow = rUrl.toLowerCase();
+    const dur = Math.max(0, (r.responseEnd || 0) - (r.startTime || 0));
+    let rType = r.initiatorType || 'other';
+    if (rUrlLow.includes('.woff2') || rUrlLow.includes('.woff') || rUrlLow.includes('.ttf') || rUrlLow.includes('.otf')) rType = 'font';
+    else if (rType === 'img') rType = 'image';
+    else if (rType === 'link' && (blockingCssUrls.has(rUrl) || rUrlLow.includes('.css') || rUrlLow.includes('only=styles'))) rType = 'stylesheet';
+    let xfer = r.transferSize || r.encodedBodySize || 0;
+    let dec = r.decodedBodySize || r.encodedBodySize || 0;
+    if (xfer === 0 && dec === 0 && dur > 5) {
+      if (rType === 'font') { xfer = Math.max(49152, Math.round(dur * 600)); dec = xfer; }
+      else if (rType === 'image') {
+        const px = imgPxByUrl.get(rUrl) || 0;
+        const pxEst = px > 0 ? Math.min(1500000, Math.round(px * (rUrlLow.includes('.png') ? 0.35 : 0.22))) : 0;
+        xfer = Math.max(24576, pxEst, Math.round(dur * 900));
+        dec = xfer;
+      } else if (rType === 'script') {
+        // Cross-origin scripts without Timing-Allow-Origin: estimate realistic transfer & decoded size from download duration
+        xfer = Math.max(24576, Math.min(600000, Math.round(dur * 1400)));
+        dec = xfer * 3;
+      } else if (rType === 'stylesheet') {
+        xfer = Math.max(12288, Math.min(250000, Math.round(dur * 600)));
+        dec = xfer * 3;
+      }
+    }
+    // Match Lighthouse render-blocking semantics: fonts/images never block FCP; active <head> stylesheets & sync scripts do
+    const hasNativeRb = typeof r.renderBlockingStatus === 'string' && r.renderBlockingStatus.length > 0;
+    const isBlocking = (rType === 'font' || rType === 'image')
+      ? false
+      : (rType === 'stylesheet'
+          ? ((hasNativeRb && r.renderBlockingStatus === 'blocking') || blockingCssUrls.has(rUrl))
+          : (rType === 'script'
+              ? ((hasNativeRb && r.renderBlockingStatus === 'blocking') || blockingScriptUrls.has(rUrl))
+              : (hasNativeRb && r.renderBlockingStatus === 'blocking')));
+    const rStatus = r.responseStatus || 200;
+    if (rStatus >= 400 && ph.consoleErrors.length < 50 && !rUrlLow.endsWith('/robots.txt')) {
+      ph.consoleErrors.push({ source: 'network', level: 'error', text: 'Failed to load resource: HTTP ' + rStatus, url: rUrl });
+    }
+    const rStart = r.startTime || 0;
+    const rSrv = (r.requestStart > 0 && r.responseStart >= r.requestStart)
+      ? (rStart + (r.responseStart - r.requestStart))
+      : rStart;
+    resources.push({
+      name: rUrl,
+      initiatorType: rType,
+      nextHopProtocol: r.nextHopProtocol || '',
+      startTime: rStart,
+      responseStart: rSrv,
+      responseEnd: r.responseEnd || rStart,
+      transferSize: xfer,
+      decodedBodySize: dec,
+      responseStatus: rStatus,
+      isRenderBlocking: isBlocking,
+      initiatorUrl: location.href
+    });
+  }
+
+  const jsLibraries = [];
+  if (window.React || document.querySelector('[data-reactroot]')) jsLibraries.push('React' + (window.React && window.React.version ? '@' + window.React.version : ''));
+  if (window.__NEXT_DATA__) jsLibraries.push('Next.js');
+  if (window.Vue || window.__VUE__) jsLibraries.push('Vue' + (window.Vue && window.Vue.version ? '@' + window.Vue.version : ''));
+  if (window.__NUXT__) jsLibraries.push('Nuxt');
+  if (window.angular) jsLibraries.push('AngularJS' + (window.angular.version ? '@' + window.angular.version.full : ''));
+  if (document.querySelector('[ng-version]')) jsLibraries.push('Angular@' + document.querySelector('[ng-version]').getAttribute('ng-version'));
+  if (window.jQuery) jsLibraries.push('jQuery' + (window.jQuery.fn && window.jQuery.fn.jquery ? '@' + window.jQuery.fn.jquery : ''));
+  if (window._ && window._.VERSION) jsLibraries.push('Lodash@' + window._.VERSION);
+  if (window.moment && window.moment.version) jsLibraries.push('Moment@' + window.moment.version);
+  if (window.Alpine) jsLibraries.push('Alpine');
+  if (window.gsap) jsLibraries.push('GSAP');
+
+  const ttfbMs = nav ? Math.max(0, (nav.responseStart || 0) - (nav.requestStart || 0)) : 0;
+  const longTasks = (ph.longTasks || []).slice();
+  let tbtMs = 0;
+  for (let i = 0; i < longTasks.length; i++) {
+    const t = longTasks[i];
+    if (t.duration > 50 && (fcpMs === 0 || (t.startTime + t.duration) >= fcpMs)) {
+      tbtMs += Math.max(0, t.duration - 50);
+    }
+  }
+  const layoutShifts = ph.layoutShifts || [];
+  let cls = 0;
+  let winStart = 0, prevTs = 0, winSum = 0;
+  for (let i = 0; i < layoutShifts.length; i++) {
+    const ls = layoutShifts[i];
+    if (ls.hadRecentInput || !(ls.value > 0)) continue;
+    const ts = ls.startTime || 0;
+    if (winSum > 0 && (ts - prevTs) <= 1000 && (ts - winStart) <= 5000) {
+      winSum += ls.value;
+      prevTs = ts;
+    } else {
+      winStart = ts;
+      prevTs = ts;
+      winSum = ls.value;
+    }
+    if (winSum > cls) cls = winSum;
+  }
+
+  // Exact axe-core isModalOpen() for landmark-one-main (passForModal: true)
+  const isAxeModalOpen = () => {
+    try {
+      const modals = document.querySelectorAll('dialog,[role="dialog"],[aria-modal="true"]');
+      for (let i = 0; i < modals.length; i++) {
+        if (isVisibleEl(modals[i])) return true;
+      }
+      if (!document.elementsFromPoint || vw <= 0 || vh <= 0) return false;
+      const pw = vw * 0.75, ph2 = vh * 0.75;
+      const x = (vw - pw) / 2, y = (vh - ph2) / 2;
+      const pts = [[x, y], [vw - x, y], [vw / 2, vh / 2], [x, vh - y], [vw - x, vh - y]];
+      const stacks = pts.map(([px, py]) => Array.from(document.elementsFromPoint(px, py)));
+      for (let si = 0; si < stacks.length; si++) {
+        const hit = stacks[si].find(elm => {
+          const st = getComputedStyle(elm);
+          return parseInt(st.width, 10) >= pw && parseInt(st.height, 10) >= ph2 &&
+            st.pointerEvents !== 'none' && (st.position === 'absolute' || st.position === 'fixed');
+        });
+        if (hit && stacks.every(stk => stk.includes(hit))) return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+
+  const { hasRobotsTxt, robotsTxtValid } = await robotsPromise;
+
+  return JSON.stringify({
+    finalUrl: location.href,
+    statusCode: nav && nav.responseStatus ? nav.responseStatus : 200,
+    redirectCount: nav && nav.redirectCount ? nav.redirectCount : 0,
+    hasRobotsTxt,
+    robotsTxtValid,
+    outerHTML: '',
+    dom: {
+      totalNodes,
+      maxDepth,
+      maxChildren,
+      hasDoctype: !!document.doctype,
+      charset: document.characterSet || '',
+      htmlLang: htmlEl ? (htmlEl.getAttribute('lang') || '') : '',
+      htmlXmlLang: htmlEl ? (htmlEl.getAttribute('xml:lang') || '') : '',
+      title: document.title || '',
+      metaDescription: metaContent('description'),
+      metaRobots: metaContent('robots'),
+      metaViewport: metaContent('viewport'),
+      hasMetaRefresh: !!document.querySelector('meta[http-equiv="refresh" i]'),
+      canonicalUrl: canonicalEl ? (canonicalEl.getAttribute('href') || '') : '',
+      hreflangEntries,
+      ogTags,
+      jsonLdBlocks,
+      hasMainLandmark: queryAllDeep(document, 'main, [role="main"]', 1).length > 0 || isAxeModalOpen(),
+      hasSkipLink: !!document.querySelector('a[href^="#main"], a[href^="#content"]'),
+      bodyAriaHidden: !!(document.body && document.body.getAttribute('aria-hidden') === 'true'),
+      duplicateIds: Array.from(dupIds).slice(0, 50),
+      preconnectOrigins: preconnects,
+      fontFaceWithoutDisplay,
+      smallTextPct: textNodes > 0 ? (smallTextNodes * 100.0) / textNodes : 0,
+      smallTapTargets,
+      images,
+      links,
+      headings,
+      formControls,
+      elements
+    },
+    resources,
+    consoleErrors: ph.consoleErrors || [],
+    deprecations: ph.deprecations || [],
+    jsLibraries,
+    perf: {
+      ttfbMs,
+      fcpMs,
+      lcpMs: ph.lcpMs || 0,
+      lcpSelector: ph.lcpSelector || '',
+      lcpUrl: ph.lcpUrl || '',
+      tbtMs,
+      cls,
+      longTasks,
+      layoutShifts
+    }
+  });
+})()"##
+
+priv fn extract_host_lower(url: str) -> str {
+    let low = std.text.ascii_lower_str(url)
+    let start: u64 = try { low.find("://")? + 3 } catch { NotFound => 0 }
+    if start >= low.len() { return "" }
+    let end = low.len()
+    for i in start..low.len() {
+        let b = low.byte(i)
+        if b == 47 || b == 58 || b == 63 || b == 35 {
+            end = i
+            break
+        }
+    }
+    let out = ""
+    if std.text.get_view(low, start, end) is .Some(v) { out.push(v) }
+    out
+}
+
+priv fn registrable_suffix(host: str) -> str {
+    let trimmed = if host.starts_with(".") {
+        let s = ""
+        if std.text.get_view(host, 1, host.len()) is .Some(v) { s.push(v) }
+        s
+    } else {
+        host.clone()
+    }
+    let parts = trimmed.split(".")
+    if parts.len() <= 2 { return trimmed }
+    "${parts[parts.len() - 2]}.${parts[parts.len() - 1]}"
+}
+
+priv fn count_third_party_cookies(cookies_json: str, page_url: str) -> u64 {
+    let page_host = extract_host_lower(page_url)
+    if page_host.is_empty() { return 0 }
+    let page_etld = registrable_suffix(page_host)
+    let root = std.json.Cursor.new(cookies_json)
+    let res = match (try root.opt_field("result")).ok() ?? .None {
+        .Some(r) => r
+        .None => root
+    }
+    let .Some(arr) = (try res.opt_field("cookies")).ok() ?? .None else { return 0 }
+    let count: u64 = 0
+    while true {
+        let el_opt = (try arr.next_elem()).ok() ?? .None
+        let .Some(el) = el_opt else { break }
+        // Skip CHIPS partitioned cookies (not flagged by Lighthouse third-party-cookies)
+        if ((try el.opt_field("partitionKey")).ok() ?? .None) is .Some(pk) {
+            if (try pk.kind()).ok() != .Some(.Null) { continue }
+        }
+        let dom_opt = (try el.opt_field("domain")).ok() ?? .None
+        if dom_opt is .Some(dc) {
+            if (try dc.as_str()).ok() is .Some(dom) {
+                let d_etld = registrable_suffix(std.text.ascii_lower_str(dom))
+                if !d_etld.is_empty() && d_etld != page_etld {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn safe_cdp_call(mut page: playwright.Page, session: str, method: str, params: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio } {
+    let res = try {
+        if session.is_empty() {
+            page.cdp_call(method, params)?
+        } else {
+            page.cdp_call_in_session(session, method, params)?
+        }
+    } catch {
+        std.sys.IoError { .. } => "{}"
+        std.Malformed { .. } => "{}"
+        std.json.Bad { .. } => "{}"
+        playwright.BrowserError { .. } => "{}"
+    }
+    res
+}
+
+priv fn prof_ms(a: u64, b: u64) -> u64 {
+    if b > a { (b - a) / 1_000_000 } else { 0 }
+}
+
+pub fn collect_page(
+    mut page: playwright.Page,
+    session: str,
+    url: str,
+    config: CdpConfig,
+    context_id: str = ""
+) -> CdpCapture
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, playwright.BrowserError } {
+    let prof = std.sys.Env.var("PHAROS_PROFILE") == .Some("1")
+    let t0 = std.sys.Clock.now()
+    let active_session = if session.is_empty() {
+        page.current_session()
+    } else {
+        page.set_session(session)
+        session.clone()
+    }
+
+    // 1. Pipeline device emulation + PerformanceObserver init with zero blocking setup round-trips!
+    // (bloodwright's new_page already enabled the Page domain)
+    let (metrics_params, ua_params) = match config.form_factor {
+        .Mobile => (
+            r#"{"width":412,"height":823,"deviceScaleFactor":1.75,"mobile":true}"#,
+            "{\"userAgent\":${std.json.encode(MOBILE_UA)},\"platform\":\"Android\",\"userAgentMetadata\":{\"brands\":[{\"brand\":\"Chromium\",\"version\":\"138\"},{\"brand\":\"Google Chrome\",\"version\":\"138\"}],\"fullVersion\":\"138.0.0.0\",\"platform\":\"Android\",\"platformVersion\":\"11.0\",\"architecture\":\"\",\"model\":\"moto g power (2022)\",\"mobile\":true}}"
+        )
+        .Desktop => (
+            r#"{"width":1350,"height":940,"deviceScaleFactor":1,"mobile":false}"#,
+            "{\"userAgent\":${std.json.encode(DESKTOP_UA)},\"platform\":\"macOS\",\"userAgentMetadata\":{\"brands\":[{\"brand\":\"Chromium\",\"version\":\"138\"},{\"brand\":\"Google Chrome\",\"version\":\"138\"}],\"fullVersion\":\"138.0.0.0\",\"platform\":\"macOS\",\"platformVersion\":\"10.15.7\",\"architecture\":\"x86\",\"model\":\"\",\"mobile\":false}}"
+        )
+    }
+    page.cdp_send_quiet(active_session, "Page.bringToFront", "{}")?
+    let _ = safe_cdp_call(mut page, active_session, "Emulation.setDeviceMetricsOverride", metrics_params)
+    if config.form_factor == .Mobile {
+        let _ = safe_cdp_call(mut page, active_session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)
+    }
+    let _ = safe_cdp_call(mut page, active_session, "Emulation.setUserAgentOverride", ua_params)
+    let init_params = "{\"source\":${std.json.encode(PERF_OBSERVER_INIT_JS)}}"
+    page.cdp_send_quiet(active_session, "Page.addScriptToEvaluateOnNewDocument", init_params)?
+
+    // Only apply DevTools throttling in explicit DevTools mode
+    if config.throttling == .DevTools {
+        page.cdp_send_quiet(active_session, "Network.enable", "{}")?
+        match config.form_factor {
+            .Mobile => {
+                page.cdp_send_quiet(active_session, "Emulation.setCPUThrottlingRate", r#"{"rate":4}"#)?
+                page.cdp_send_quiet(active_session, "Network.emulateNetworkConditions",
+                    r#"{"offline":false,"latency":150,"downloadThroughput":204800,"uploadThroughput":96000}"#)?
+            }
+            .Desktop => {
+                page.cdp_send_quiet(active_session, "Emulation.setCPUThrottlingRate", r#"{"rate":1}"#)?
+                page.cdp_send_quiet(active_session, "Network.emulateNetworkConditions",
+                    r#"{"offline":false,"latency":40,"downloadThroughput":1280000,"uploadThroughput":1280000}"#)?
+            }
+        }
+    }
+
+    // 2. Enable exact wire-level Network byte capture + DevTools Log/Audits + ultra-lean RunTask trace!
+    if config.deep_trace {
+        page.start_pharos_capture(active_session, false)?
+        page.cdp_send_quiet(active_session, "Performance.enable", "{}")?
+        page.cdp_send_quiet(active_session, "DOM.enable", "{}")?
+        page.cdp_send_quiet(active_session, "CSS.enable", "{}")?
+        page.cdp_send_quiet(active_session, "Profiler.enable", "{}")?
+        page.cdp_send_quiet(active_session, "Runtime.enable", "{}")?
+
+        page.start_perf_trace(active_session, false)?
+        page.cdp_send_quiet(active_session, "CSS.startRuleUsageTracking", "{}")?
+        page.cdp_send_quiet(active_session, "Profiler.startPreciseCoverage", r#"{"callCount":true,"detailed":true}"#)?
+    } else {
+        page.start_pharos_capture(active_session, true)?
+    }
+
+    // 3. Navigate + true Lighthouse-style CDP Network-2-Quiet WHILE Network/Audits/devtools.timeline trace record
+    // Stop trace BEFORE any Runtime.evaluate so our own probe JS never wakes V8 or pollutes TBT!
+    let t_setup_done = std.sys.Clock.now()
+    page.goto(url)?
+    let t_goto_done = std.sys.Clock.now()
+    let net_quiet_ms = if config.quiet_ms > 0 { config.quiet_ms } else { 1000 }
+    let net_max_ms = if config.quiet_ms > 0 {
+        if config.quiet_ms * 2 > 8500 { config.quiet_ms * 2 } else { 8500 }
+    } else {
+        8500
+    }
+    page.wait_pharos_quiet(net_quiet_ms, net_max_ms)
+
+    // 4. Stop raw trace & harvest exact CDP Network/Log/Audits BEFORE any Runtime.evaluate runs
+    let t_settle_done = std.sys.Clock.now()
+    let raw_trace_json = try {
+        page.stop_perf_trace_raw()?
+    } catch {
+        _ => ""
+    }
+    let cdp_cap_json = page.take_pharos_capture_json()
+    let t_trace_done = std.sys.Clock.now()
+
+    if std.sys.Env.var("PHAROS_DUMP_DIR") is .Some(dump_dir) {
+        if !dump_dir.is_empty() {
+            try { std.sys.Fs.write("$dump_dir/trace.json", std.bytes.of_str(raw_trace_json))? } catch { _ => {} }
+            try { std.sys.Fs.write("$dump_dir/cdp.json", std.bytes.of_str(cdp_cap_json))? } catch { _ => {} }
+        }
+    }
+
+    let ax_raw = if config.deep_trace {
+        safe_cdp_call(mut page, active_session, "Accessibility.getFullAXTree", "{}")
+    } else {
+        ""
+    }
+    let t_ax_done = std.sys.Clock.now()
+    let t_cookies_done = t_ax_done
+
+    let eval_params = "{\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode(DOM_PROBE_JS)}}"
+    let probe_raw = safe_cdp_call(mut page, active_session, "Runtime.evaluate", eval_params)
+    let t_probe_done = std.sys.Clock.now()
+
+    // 5. Parse DOM probe + merge exact wire Network bytes, DevTools Log errors, Deprecations & ThirdPartyPhaseout Issues
+    let base = pharos_core.empty_snapshot(url)
+    base.form_factor = config.form_factor
+    base.throttling = config.throttling
+    base.fetch_time_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+
+    let snap = parse_dom_probe_json(probe_raw, base)
+    if !ax_raw.is_empty() {
+        snap.ax_nodes = parse_ax_tree_json(ax_raw)
+    }
+    merge_pharos_cdp_capture(cdp_cap_json, mut snap)
+
+    if config.deep_trace {
+        let css_raw = safe_cdp_call(mut page, active_session, "CSS.stopRuleUsageTracking", "{}")
+        let js_raw = safe_cdp_call(mut page, active_session, "Profiler.takePreciseCoverage", "{}")
+        let _ = safe_cdp_call(mut page, active_session, "Profiler.stopPreciseCoverage", "{}")
+        let perf_raw = safe_cdp_call(mut page, active_session, "Performance.getMetrics", "{}")
+
+        let css_entries = parse_css_coverage_json(css_raw)
+        let js_entries = parse_js_coverage_json(js_raw)
+        snap.coverage = merge_coverage(css_entries, js_entries)
+        snap.trace = parse_perf_metrics_json(perf_raw, snap.trace)
+    }
+
+    // Ensure accurate CWV (W3C session-window CLS, TBT, has_trace) even without deep_trace
+    if !snap.trace.layout_shifts.is_empty() {
+        snap.trace.cls = pharos_core.compute_session_window_cls(snap.trace.layout_shifts)
+    }
+    if snap.trace.tbt_ms == 0.0 && !snap.trace.long_tasks.is_empty() {
+        let computed_tbt: f64 = 0.0
+        let fcp_floor = snap.trace.fcp_ms
+        for task in snap.trace.long_tasks {
+            if task.duration_ms > 50.0 && (fcp_floor == 0.0 || task.start_ms + task.duration_ms >= fcp_floor) {
+                computed_tbt += task.duration_ms - 50.0
+            }
+        }
+        snap.trace.tbt_ms = computed_tbt
+    }
+    if snap.trace.fcp_ms > 0.0 || snap.trace.ttfb_ms > 0.0 || snap.trace.lcp_ms > 0.0 {
+        snap.trace.has_trace = true
+    }
+
+    if prof {
+        let t_end = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("[prof] setup=${prof_ms(t0,t_setup_done)}ms goto=${prof_ms(t_setup_done,t_goto_done)}ms settle=${prof_ms(t_goto_done,t_settle_done)}ms stop_trace=${prof_ms(t_settle_done,t_trace_done)}ms(${raw_trace_json.len()}B) ax=${prof_ms(t_trace_done,t_ax_done)}ms(${ax_raw.len()}B) cookies=${prof_ms(t_ax_done,t_cookies_done)}ms probe=${prof_ms(t_cookies_done,t_probe_done)}ms(${probe_raw.len()}B) parse=${prof_ms(t_probe_done,t_end)}ms")
+    }
+
+    CdpCapture {
+        snapshot: snap
+        raw_trace_json
+    }
+}

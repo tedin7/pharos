@@ -1,0 +1,225 @@
+namespace pharos_core
+
+fn sample_sarif_report() -> AuditReport {
+    AuditReport {
+        pharos_version: "0.1.0"
+        lighthouse_compat_version: "12.3.0"
+        requested_url: "https://example.org/app"
+        final_url: "https://example.org/app"
+        fetch_time_iso: "2026-12-29T00:00:00Z"
+        form_factor: .Mobile
+        categories: []
+        audits: [
+            AuditResult {
+                id: "is-on-https"
+                title: "Uses HTTPS"
+                description: "All sites should be protected with HTTPS."
+                category: .BestPractices
+                weight: 5
+                display_mode: .Binary
+                outcome: .Scored { score: 1.0 }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: ""
+                findings: []
+            }
+            AuditResult {
+                id: "largest-contentful-paint"
+                title: "Largest Contentful Paint"
+                description: "LCP measures loading performance."
+                category: .Performance
+                weight: 25
+                display_mode: .Numeric
+                outcome: .Scored { score: 0.68 }
+                numeric_value: 3100.0
+                numeric_unit: "millisecond"
+                display_value: "3.1 s"
+                findings: []
+            }
+            AuditResult {
+                id: "meta-description"
+                title: "Document does not have a meta description"
+                description: "Meta descriptions may be included in search results."
+                category: .Seo
+                weight: 10
+                display_mode: .Binary
+                outcome: .Scored { score: 0.0 }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: "Missing description"
+                findings: []
+            }
+            AuditResult {
+                id: "hreflang"
+                title: "Valid hreflang"
+                description: "Not applicable here."
+                category: .Seo
+                weight: 0
+                display_mode: .NotApplicable
+                outcome: .NotApplicable
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: ""
+                findings: []
+            }
+            AuditResult {
+                id: "trace-parse"
+                title: "Trace analysis"
+                description: "Analyzes Chrome trace."
+                category: .Performance
+                weight: 0
+                display_mode: .Error
+                outcome: .Error { message: "Truncated JSON" }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: ""
+                findings: []
+            }
+        ]
+        elapsed_ms: 88.0
+    }
+}
+
+test "render_sarif produces valid SARIF 2.1.0 JSON parseable by std.json.Cursor" {
+    let sarif = render_sarif(sample_sarif_report())
+    let raw = std.bytes.of_str(sarif)
+    let root = std.json.Cursor.new(raw)
+
+    // Strict full-document validation
+    let validator = root
+    validator.skip_value()?
+    assert validator.at_end()
+
+    assert root.field("$$schema")?.as_str()? == "https://json.schemastore.org/sarif-2.1.0.json"
+    assert root.field("version")?.as_str()? == "2.1.0"
+
+    let run0 = root.field("runs")?.index(0)?
+    let driver = run0.field("tool")?.field("driver")?
+    assert driver.field("name")?.as_str()? == "Pharos"
+    assert driver.field("version")?.as_str()? == "0.1.0"
+
+    // Rules include all 5 audits
+    let rules = driver.field("rules")?
+    let rule_count: u64 = 0
+    let r_iter = rules
+    loop () {
+        let .Some(_) = r_iter.next_elem()? else {
+            break
+        }
+        rule_count += 1
+        continue()
+    }
+    assert rule_count == 5
+
+    // Results include warning (0.68), error (0.0), and Error outcome (3 total); passed (1.0) and N/A excluded
+    let results = run0.field("results")?
+    let res0 = results.index(0)?
+    assert res0.field("ruleId")?.as_str()? == "largest-contentful-paint"
+    assert res0.field("level")?.as_str()? == "warning"
+    assert res0.field("message")?.field("text")?.as_str()?.contains("3.1 s")
+    assert res0.field("locations")?.index(0)?.field("physicalLocation")?.field("artifactLocation")?.field("uri")?.as_str()? == "https://example.org/app"
+
+    let res1 = results.index(1)?
+    assert res1.field("ruleId")?.as_str()? == "meta-description"
+    assert res1.field("level")?.as_str()? == "error"
+
+    let res2 = results.index(2)?
+    assert res2.field("ruleId")?.as_str()? == "trace-parse"
+    assert res2.field("level")?.as_str()? == "error"
+    assert res2.field("message")?.field("text")?.as_str()?.contains("Truncated JSON")
+}
+
+test "render_sarif emits empty results when all audits pass" {
+    let r = AuditReport {
+        pharos_version: "0.1.0"
+        lighthouse_compat_version: "12.3.0"
+        requested_url: "https://fast.dev"
+        final_url: "https://fast.dev"
+        fetch_time_iso: "2026-12-29T00:00:00Z"
+        form_factor: .Desktop
+        categories: []
+        audits: [
+            AuditResult {
+                id: "document-title"
+                title: "Document has a <title> element"
+                description: "Title present."
+                category: .Seo
+                weight: 10
+                display_mode: .Binary
+                outcome: .Scored { score: 1.0 }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: ""
+                findings: []
+            }
+        ]
+        elapsed_ms: 12.0
+    }
+    let sarif = render_sarif(r)
+    let raw = std.bytes.of_str(sarif)
+    let root = std.json.Cursor.new(raw)
+    let res_iter = root.field("runs")?.index(0)?.field("results")?
+    assert res_iter.next_elem()?.is_none()
+}
+
+test "render_sarif deduplicates rule IDs and falls back to requested_url when final_url empty" {
+    let r = AuditReport {
+        pharos_version: ""
+        lighthouse_compat_version: "12.3.0"
+        requested_url: "https://fallback.test/page"
+        final_url: ""
+        fetch_time_iso: "2026-12-29T00:00:00Z"
+        form_factor: .Mobile
+        categories: []
+        audits: [
+            AuditResult {
+                id: "dup-rule"
+                title: "First instance"
+                description: "Desc 1"
+                category: .Seo
+                weight: 5
+                display_mode: .Binary
+                outcome: .Scored { score: 0.2 }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: "bad"
+                findings: []
+            }
+            AuditResult {
+                id: "dup-rule"
+                title: "Second instance"
+                description: "Desc 2"
+                category: .Seo
+                weight: 5
+                display_mode: .Binary
+                outcome: .Scored { score: 0.6 }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: "warn"
+                findings: []
+            }
+        ]
+        elapsed_ms: 10.0
+    }
+    let sarif = render_sarif(r)
+    let raw = std.bytes.of_str(sarif)
+    let root = std.json.Cursor.new(raw)
+    let run0 = root.field("runs")?.index(0)?
+
+    let rules_iter = run0.field("tool")?.field("driver")?.field("rules")?
+    let rule_count: u64 = 0
+    loop () {
+        let .Some(_) = rules_iter.next_elem()? else {
+            break
+        }
+        rule_count += 1
+        continue()
+    }
+    assert rule_count == 1
+
+    let res0 = run0.field("results")?.index(0)?
+    assert res0.field("level")?.as_str()? == "error"
+    assert res0.field("locations")?.index(0)?.field("physicalLocation")?.field("artifactLocation")?.field("uri")?.as_str()? == "https://fallback.test/page"
+    let res1 = run0.field("results")?.index(1)?
+    assert res1.field("level")?.as_str()? == "warning"
+}

@@ -1,0 +1,425 @@
+namespace pharos_core
+
+// ---------------------------------------------------------------------------
+// Google Lighthouse 13.9.1 Lantern Discrete-Event Simulator (Apache 2.0)
+// Ports: Simulator.js + SimulationTimingMap.js
+// ---------------------------------------------------------------------------
+
+pub const LANTERN_DEFAULT_MAX_CONCURRENT_REQUESTS: u64 = 10
+pub const LANTERN_DEFAULT_LAYOUT_TASK_MULTIPLIER: f64 = 0.5
+pub const LANTERN_DEFAULT_MAX_CPU_TASK_MS: f64 = 10000.0
+
+@derive(Copy, Eq)
+priv enum LanternSimState {
+    NotReady
+    Ready
+    InProgress
+    Complete
+}
+
+@derive(Copy)
+pub struct LanternSimOptions {
+    pub rtt_ms: f64
+    pub throughput_bps: f64
+    pub cpu_slowdown: f64
+    pub layout_task_multiplier: f64
+    pub max_concurrent_requests: u64
+    pub flexible_ordering: bool
+}
+
+@derive(Copy)
+pub struct LanternNodeTiming {
+    pub node_id: u64
+    pub included: bool
+    pub queued_time: f64
+    pub start_time: f64
+    pub end_time: f64
+    pub duration: f64
+    pub time_elapsed: f64
+    pub time_elapsed_overshoot: f64
+    pub bytes_downloaded: f64
+    pub estimated_time_elapsed: f64
+    pub conn_timing: LanternConnectionTiming
+}
+
+pub struct LanternSimResult {
+    pub time_in_ms: f64
+    pub node_timings: Vec<LanternNodeTiming>
+}
+
+pub fn lantern_sim_options(rtt_ms: f64, throughput_bps: f64, cpu_slowdown: f64) -> LanternSimOptions {
+    LanternSimOptions {
+        rtt_ms: rtt_ms
+        throughput_bps: throughput_bps
+        cpu_slowdown: cpu_slowdown
+        layout_task_multiplier: LANTERN_DEFAULT_LAYOUT_TASK_MULTIPLIER
+        max_concurrent_requests: LANTERN_DEFAULT_MAX_CONCURRENT_REQUESTS
+        flexible_ordering: true
+    }
+}
+
+priv fn compute_node_start_position(node: LanternGraphNode, flexible_ordering: bool) -> f64 {
+    if node.kind == .Cpu || !flexible_ordering {
+        return node.start_time_ms
+    }
+    node.start_time_ms + lantern_priority_penalty_ms(node.priority)
+}
+
+priv fn insert_ready_sorted(
+    mut ready_list: Vec<u64>,
+    node_id: u64,
+    start_positions: Vec<f64>,
+) {
+    let pos = start_positions[node_id]
+    ready_list.push(node_id)
+    let j = ready_list.len() - 1
+    while j > 0 && start_positions[ready_list[j - 1]] > pos {
+        ready_list[j] = ready_list[j - 1]
+        j -= 1
+    }
+    ready_list[j] = node_id
+}
+
+priv fn remove_from_ready(mut ready_list: Vec<u64>, node_id: u64) {
+    let write_idx: u64 = 0
+    for i in 0..ready_list.len() {
+        if ready_list[i] != node_id {
+            ready_list[write_idx] = ready_list[i]
+            write_idx += 1
+        }
+    }
+    ready_list.truncate(write_idx)
+}
+
+// Run exact discrete-event Lantern simulation on the subgraph selected by `raw_mask`.
+pub fn lantern_simulate(
+    graph: LanternGraph,
+    raw_mask: Vec<bool>,
+    requests: Vec<NetworkRequest>,
+    analysis: LanternNetworkAnalysis,
+    opts: LanternSimOptions,
+) -> LanternSimResult {
+    let n = graph.nodes.len()
+    let timings: Vec<LanternNodeTiming> = []
+    for i in 0..n {
+        timings.push(LanternNodeTiming {
+            node_id: i
+            included: false
+            queued_time: 0.0
+            start_time: 0.0
+            end_time: 0.0
+            duration: 0.0
+            time_elapsed: 0.0
+            time_elapsed_overshoot: 0.0
+            bytes_downloaded: 0.0
+            estimated_time_elapsed: 0.0
+            conn_timing: lantern_empty_conn_timing()
+        })
+    }
+    if n == 0 {
+        return LanternSimResult {
+            time_in_ms: 0.0
+            node_timings: timings
+        }
+    }
+
+    let mask = lantern_graph_close_ancestors(graph, raw_mask)
+
+    // Collect active request indices for ConnectionPool initialization
+    let active_req_indices: Vec<u64> = []
+    let start_positions: Vec<f64> = []
+    let states: Vec<LanternSimState> = []
+    let ready_list: Vec<u64> = []
+
+    for i in 0..n {
+        start_positions.push(compute_node_start_position(graph.nodes[i], opts.flexible_ordering))
+        if !mask[i] {
+            states.push(.Complete)
+        } else {
+            timings[i].included = true
+            if graph.nodes[i].kind == .Network && !graph.nodes[i].is_connectionless {
+                active_req_indices.push(graph.nodes[i].req_idx)
+            }
+            // Check if all active dependencies are absent
+            let has_active_dep = false
+            let dep_len = graph.nodes[i].deps.len()
+            for j in 0..dep_len {
+                let d = graph.nodes[i].deps[j]
+                if d < n && mask[d] {
+                    has_active_dep = true
+                    break
+                }
+            }
+            if !has_active_dep {
+                states.push(.Ready)
+                timings[i].queued_time = 0.0
+                insert_ready_sorted(mut ready_list, i, start_positions)
+            } else {
+                states.push(.NotReady)
+            }
+        }
+    }
+
+    let dns = lantern_dns_cache_new(opts.rtt_ms)
+    let pool = lantern_pool_new(
+        requests,
+        active_req_indices,
+        opts.rtt_ms,
+        opts.throughput_bps,
+        analysis,
+    )
+
+    let max_sat = lantern_tcp_max_saturated_conns(opts.rtt_ms, opts.throughput_bps)
+    let max_concurrent: u64 = if max_sat < opts.max_concurrent_requests {
+        max_sat
+    } else {
+        opts.max_concurrent_requests
+    }
+    if max_concurrent < 1 {
+        max_concurrent = 1
+    }
+    let layout_mult = opts.cpu_slowdown * opts.layout_task_multiplier
+
+    let total_elapsed: f64 = 0.0
+    let net_in_prog: u64 = 0
+    let cpu_in_prog: u64 = 0
+    let total_in_prog: u64 = 0
+    let iteration: u64 = 0
+
+    while (!ready_list.is_empty() || total_in_prog > 0) && iteration < 100000 {
+        // 1. Move all possible Ready nodes to InProgress in priority/start_pos order
+        let ready_snapshot = ready_list.clone()
+        for ri in 0..ready_snapshot.len() {
+            let nid = ready_snapshot[ri]
+            if states[nid] != .Ready {
+                continue
+            }
+            if graph.nodes[nid].kind == .Cpu {
+                if cpu_in_prog == 0 {
+                    remove_from_ready(mut ready_list, nid)
+                    states[nid] = .InProgress
+                    timings[nid].start_time = total_elapsed
+                    timings[nid].time_elapsed = 0.0
+                    cpu_in_prog += 1
+                    total_in_prog += 1
+                }
+            } else {
+                let is_connless = graph.nodes[nid].is_connectionless
+                if !is_connless {
+                    if net_in_prog >= max_concurrent {
+                        continue
+                    }
+                    let orig = graph.nodes[nid].origin.clone()
+                    let conn_opt = lantern_pool_acquire(mut pool, nid, orig)
+                    let .Some(ci) = conn_opt else {
+                        continue
+                    }
+                    // Reset H2 overflow if node was just queued at this exact timestamp
+                    if std.f64.abs(timings[nid].queued_time - total_elapsed) < 1e-6 {
+                        pool.connections[ci].h2_overflow_bytes_downloaded = 0.0
+                    }
+                    net_in_prog += 1
+                }
+                remove_from_ready(mut ready_list, nid)
+                states[nid] = .InProgress
+                timings[nid].start_time = total_elapsed
+                timings[nid].time_elapsed = 0.0
+                timings[nid].time_elapsed_overshoot = 0.0
+                timings[nid].bytes_downloaded = 0.0
+                total_in_prog += 1
+            }
+        }
+
+        if total_in_prog == 0 {
+            break
+        }
+
+        // 2. Update network capacity across all in-use TCP connections
+        if net_in_prog > 0 {
+            let per_conn_bps = opts.throughput_bps / net_in_prog.to_f64()
+            for ci in 0..pool.connections.len() {
+                if pool.in_use[ci] {
+                    pool.connections[ci].throughput = per_conn_bps
+                }
+            }
+        }
+
+        // 3. Find minimum estimated completion time across all InProgress nodes
+        let min_dt: f64 = std.f64.INFINITY
+        for nid in 0..n {
+            if states[nid] != .InProgress {
+                continue
+            }
+            let est: f64 = if graph.nodes[nid].kind == .Cpu {
+                let mult = if graph.nodes[nid].did_layout { layout_mult } else { opts.cpu_slowdown }
+                let total_dur = std.f64.min(
+                    lantern_round_nonneg(graph.nodes[nid].duration_ms * mult),
+                    LANTERN_DEFAULT_MAX_CPU_TASK_MS,
+                )
+                std.f64.max(0.0, total_dur - timings[nid].time_elapsed)
+            } else if graph.nodes[nid].from_disk_cache {
+                let size_mb = graph.nodes[nid].resource_bytes / 1048576.0
+                let rem = 8.0 + 20.0 * size_mb - timings[nid].time_elapsed
+                std.f64.max(0.0, rem + timings[nid].time_elapsed_overshoot)
+            } else if graph.nodes[nid].is_non_network_protocol {
+                let size_mb = graph.nodes[nid].resource_bytes / 1048576.0
+                let rem = 2.0 + 10.0 * size_mb - timings[nid].time_elapsed
+                std.f64.max(0.0, rem + timings[nid].time_elapsed_overshoot)
+            } else {
+                let conn_opt = lantern_pool_active_conn(pool, nid)
+                match conn_opt {
+                    .Some(ci) => {
+                        let host = graph.nodes[nid].host.clone()
+                        let dns_ms = lantern_dns_time_until_resolution(
+                            mut dns,
+                            host,
+                            timings[nid].start_time,
+                            true,
+                        )
+                        let bytes_left = std.f64.max(0.0, graph.nodes[nid].transfer_bytes - timings[nid].bytes_downloaded)
+                        let is_serial_hop = std.f64.abs(timings[nid].queued_time - timings[nid].start_time) < 1e-6
+                        let calc = lantern_tcp_simulate_download_until(
+                            pool.connections[ci],
+                            bytes_left,
+                            timings[nid].time_elapsed,
+                            std.f64.INFINITY,
+                            dns_ms,
+                            is_serial_hop,
+                        )
+                        std.f64.max(0.0, calc.time_elapsed + timings[nid].time_elapsed_overshoot)
+                    }
+                    .None => 0.0
+                }
+            }
+            timings[nid].estimated_time_elapsed = est
+            if est < min_dt {
+                min_dt = est
+            }
+        }
+
+        if !lantern_is_finite(min_dt) {
+            break
+        }
+        total_elapsed = total_elapsed + min_dt
+        iteration += 1
+
+        // 4. Advance all InProgress nodes by min_dt and complete finished nodes
+        let newly_completed: Vec<u64> = []
+        for nid in 0..n {
+            if states[nid] != .InProgress {
+                continue
+            }
+            let is_finished = timings[nid].estimated_time_elapsed <= min_dt + 1e-6
+            if graph.nodes[nid].kind == .Cpu || graph.nodes[nid].is_connectionless {
+                if is_finished {
+                    states[nid] = .Complete
+                    timings[nid].end_time = total_elapsed
+                    timings[nid].duration = std.f64.max(0.0, total_elapsed - timings[nid].start_time)
+                    if graph.nodes[nid].kind == .Cpu && cpu_in_prog > 0 {
+                        cpu_in_prog -= 1
+                    }
+                    if total_in_prog > 0 {
+                        total_in_prog -= 1
+                    }
+                    newly_completed.push(nid)
+                } else {
+                    timings[nid].time_elapsed = timings[nid].time_elapsed + min_dt
+                }
+            } else {
+                let conn_opt = lantern_pool_active_conn(pool, nid)
+                match conn_opt {
+                    .Some(ci) => {
+                        let host = graph.nodes[nid].host.clone()
+                        let dns_ms = lantern_dns_time_until_resolution(
+                            mut dns,
+                            host,
+                            timings[nid].start_time,
+                            true,
+                        )
+                        let bytes_left = std.f64.max(0.0, graph.nodes[nid].transfer_bytes - timings[nid].bytes_downloaded)
+                        let h2_used: f64 = if pool.connections[ci].multiplexed {
+                            std.f64.min(bytes_left, pool.connections[ci].h2_overflow_bytes_downloaded)
+                        } else {
+                            0.0
+                        }
+                        let is_serial_hop = std.f64.abs(timings[nid].queued_time - timings[nid].start_time) < 1e-6
+                        let calc = lantern_tcp_simulate_download_until(
+                            pool.connections[ci],
+                            bytes_left,
+                            timings[nid].time_elapsed,
+                            min_dt - timings[nid].time_elapsed_overshoot,
+                            dns_ms,
+                            is_serial_hop,
+                        )
+                        pool.connections[ci].congestion_window = calc.congestion_window
+                        if pool.connections[ci].multiplexed {
+                            pool.connections[ci].h2_overflow_bytes_downloaded = calc.extra_bytes_downloaded
+                        }
+                        if is_finished {
+                            pool.connections[ci].warmed = true
+                            lantern_pool_release(mut pool, nid)
+                            states[nid] = .Complete
+                            timings[nid].end_time = total_elapsed
+                            timings[nid].duration = std.f64.max(0.0, total_elapsed - timings[nid].start_time)
+                            timings[nid].conn_timing = calc.timing
+                            if net_in_prog > 0 {
+                                net_in_prog -= 1
+                            }
+                            if total_in_prog > 0 {
+                                total_in_prog -= 1
+                            }
+                            newly_completed.push(nid)
+                        } else {
+                            timings[nid].time_elapsed = timings[nid].time_elapsed + calc.time_elapsed
+                            timings[nid].time_elapsed_overshoot = timings[nid].time_elapsed_overshoot + (calc.time_elapsed - min_dt)
+                            timings[nid].bytes_downloaded = timings[nid].bytes_downloaded + calc.bytes_downloaded + h2_used
+                        }
+                    }
+                    .None => {
+                        states[nid] = .Complete
+                        timings[nid].end_time = total_elapsed
+                        timings[nid].duration = std.f64.max(0.0, total_elapsed - timings[nid].start_time)
+                        if net_in_prog > 0 {
+                            net_in_prog -= 1
+                        }
+                        if total_in_prog > 0 {
+                            total_in_prog -= 1
+                        }
+                        newly_completed.push(nid)
+                    }
+                }
+            }
+        }
+
+        // 5. Enqueue newly ready dependents whose active dependencies are all Complete
+        for di in 0..newly_completed.len() {
+            let done_id = newly_completed[di]
+            let dep_children_len = graph.nodes[done_id].dependents.len()
+            for ci in 0..dep_children_len {
+                let child = graph.nodes[done_id].dependents[ci]
+                if child >= n || states[child] != .NotReady || !mask[child] {
+                    continue
+                }
+                let all_deps_done = true
+                let cdep_len = graph.nodes[child].deps.len()
+                for k in 0..cdep_len {
+                    let dep = graph.nodes[child].deps[k]
+                    if dep < n && mask[dep] && states[dep] != .Complete {
+                        all_deps_done = false
+                        break
+                    }
+                }
+                if all_deps_done {
+                    states[child] = .Ready
+                    timings[child].queued_time = total_elapsed
+                    insert_ready_sorted(mut ready_list, child, start_positions)
+                }
+            }
+        }
+    }
+
+    LanternSimResult {
+        time_in_ms: total_elapsed
+        node_timings: timings
+    }
+}

@@ -1,0 +1,136 @@
+namespace pharos_core
+
+fn sarif_result_message(a: AuditResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str(a.title)
+    if !a.display_value.is_empty() {
+        out.push_str(" (")
+        out.push_str(a.display_value)
+        out.push_str(")")
+    }
+    match a.outcome {
+        .Error { message } => {
+            if !message.is_empty() {
+                out.push_str(" - Error: ")
+                out.push_str(message)
+            }
+        }
+        _ => {
+            if !a.description.is_empty() {
+                out.push_str(": ")
+                out.push_str(a.description)
+            }
+        }
+    }
+    bytes_to_str(out)
+}
+
+fn sarif_artifact_uri(report: AuditReport) -> str {
+    if !report.final_url.is_empty() {
+        return report.final_url.clone()
+    }
+    if !report.requested_url.is_empty() {
+        return report.requested_url.clone()
+    }
+    "about:blank"
+}
+
+/// Renders an AuditReport as valid SARIF 2.1.0 JSON for GitHub Code Scanning and CI pipelines.
+pub fn render_sarif(report: AuditReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let ver = if report.pharos_version.is_empty() {
+        "0.1.0"
+    } else {
+        report.pharos_version.clone()
+    }
+    let uri = sarif_artifact_uri(report)
+
+    out.push_str("{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"Pharos\",\"version\":")
+    push_json_str(mut out, ver)
+    out.push_str(",\"informationUri\":\"https://github.com/tedin7/pharos\",\"rules\":[")
+
+    let seen: Set<str> = Set.new()
+    let first_rule: bool = true
+    let n_audits = report.audits.len()
+    for i in 0..n_audits {
+        let a = report.audits[i]
+        if !seen.contains(a.id) {
+            let _ = seen.insert(a.id.clone())
+            if !first_rule {
+                out.push_str(",")
+            }
+            first_rule = false
+            let cat_str = category_id_str(a.category)
+            out.push_str("{\"id\":")
+            push_json_str(mut out, a.id)
+            out.push_str(",\"name\":")
+            push_json_str(mut out, a.id)
+            out.push_str(",\"shortDescription\":{\"text\":")
+            push_json_str(mut out, a.title)
+            out.push_str("},\"fullDescription\":{\"text\":")
+            push_json_str(mut out, a.description)
+            out.push_str("},\"properties\":{\"category\":")
+            push_json_str(mut out, cat_str)
+            out.push_str(",\"tags\":[")
+            push_json_str(mut out, cat_str)
+            out.push_str(",\"lighthouse\"]}}")
+        }
+    }
+
+    out.push_str("]}},\"results\":[")
+
+    let first_res: bool = true
+    for i in 0..n_audits {
+        let a = report.audits[i]
+        let emit_level: str = ""
+        let has_score: bool = false
+        let score_val: f64 = 0.0
+
+        match a.outcome {
+            .Scored { score } => {
+                if score < 0.5 {
+                    emit_level = "error"
+                    has_score = true
+                    score_val = score
+                } else if score < 0.9 {
+                    emit_level = "warning"
+                    has_score = true
+                    score_val = score
+                }
+            }
+            .Error { .. } => {
+                emit_level = "error"
+            }
+            .Informative => {}
+            .NotApplicable => {}
+        }
+
+        if !emit_level.is_empty() {
+            if !first_res {
+                out.push_str(",")
+            }
+            first_res = false
+            out.push_str("{\"ruleId\":")
+            push_json_str(mut out, a.id)
+            out.push_str(",\"level\":")
+            push_json_str(mut out, emit_level)
+            out.push_str(",\"message\":{\"text\":")
+            push_json_str(mut out, sarif_result_message(a))
+            out.push_str("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":")
+            push_json_str(mut out, uri)
+            out.push_str("}}}]")
+            if has_score {
+                out.push_str(",\"properties\":{\"category\":")
+                push_json_str(mut out, category_id_str(a.category))
+                out.push_str(",\"score\":")
+                push_json_f64(mut out, score_val)
+                out.push_str("}")
+            }
+            out.push_str("}")
+        }
+    }
+
+    out.push_str("]}]}")
+
+    bytes_to_str(out)
+}

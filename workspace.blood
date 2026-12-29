@@ -1,0 +1,14 @@
+Workspace {
+    members: [
+        "pkg/pharos_core"
+        "pkg/pharos_crawl"
+        "pkg/pharos_cdp"
+        "pkg/pharos_cli"
+        "pkg/pharos_wasm"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

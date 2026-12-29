@@ -1,0 +1,396 @@
+namespace pharos_core
+
+/// Escapes HTML special characters to prevent XSS injection.
+pub fn escape_html(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == 38 {
+            out.push_str("&amp;")
+        } else if b == 60 {
+            out.push_str("&lt;")
+        } else if b == 62 {
+            out.push_str("&gt;")
+        } else if b == 34 {
+            out.push_str("&quot;")
+        } else if b == 39 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    bytes_to_str(out)
+}
+
+fn score_to_pct_u64(score: f64) -> u64 {
+    if score.is_nan() || score <= 0.0 {
+        return 0
+    }
+    if score >= 1.0 {
+        return 100
+    }
+    (score * 100.0).round().to_u64()
+}
+
+fn score_band_color(pct: u64) -> str {
+    if pct >= 90 {
+        "#0cce6b"
+    } else if pct >= 50 {
+        "#ffa400"
+    } else {
+        "#ff4e42"
+    }
+}
+
+fn score_band_class(pct: u64) -> str {
+    if pct >= 90 {
+        "band-pass"
+    } else if pct >= 50 {
+        "band-warn"
+    } else {
+        "band-fail"
+    }
+}
+
+fn is_safe_http_url(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+fn fmt_f64_1(x: f64) -> str {
+    if x.is_nan() || x.is_infinite() {
+        return "0.0"
+    }
+    std.text.fmt_f64_fixed(x, 1)
+}
+
+fn fmt_f64_2(x: f64) -> str {
+    if x.is_nan() || x.is_infinite() {
+        return "0.00"
+    }
+    std.text.fmt_f64_fixed(x, 2)
+}
+
+fn audit_status_key(a: AuditResult) -> str {
+    match a.outcome {
+        .Scored { score } => {
+            if score >= 0.9 {
+                "passed"
+            } else if score >= 0.5 {
+                "warning"
+            } else {
+                "failed"
+            }
+        }
+        .NotApplicable => "na"
+        .Informative => "info"
+        .Error { .. } => "failed"
+    }
+}
+
+fn push_gauge_card(mut out: std.bytes.Bytes, cat: CategoryScore) {
+    let pct = score_to_pct_u64(cat.score)
+    let color = score_band_color(pct)
+    let band = score_band_class(pct)
+    let cid = category_id_str(cat.id)
+    // Circumference for r=52: 2 * pi * 52 = 326.7256
+    let circ = 326.73
+    let clamped = if cat.score.is_nan() || cat.score < 0.0 {
+        0.0
+    } else if cat.score > 1.0 {
+        1.0
+    } else {
+        cat.score
+    }
+    let offset = circ * (1.0 - clamped)
+
+    out.push_str("<a class=\"gauge-card ")
+    out.push_str(band)
+    out.push_str("\" href=\"#cat-")
+    out.push_str(escape_html(cid))
+    out.push_str("\"><svg class=\"gauge\" viewBox=\"0 0 120 120\" width=\"96\" height=\"96\" aria-label=\"")
+    out.push_str(escape_html(cat.title))
+    out.push_str(" score ")
+    out.push_u64(pct)
+    out.push_str("\"><circle class=\"gauge-bg\" cx=\"60\" cy=\"60\" r=\"52\"/>")
+    out.push_str("<circle class=\"gauge-arc\" cx=\"60\" cy=\"60\" r=\"52\" stroke=\"")
+    out.push_str(color)
+    out.push_str("\" stroke-dasharray=\"")
+    out.push_str(fmt_f64_2(circ))
+    out.push_str("\" stroke-dashoffset=\"")
+    out.push_str(fmt_f64_2(offset))
+    out.push_str("\"/><text class=\"gauge-text\" x=\"60\" y=\"66\" text-anchor=\"middle\" fill=\"")
+    out.push_str(color)
+    out.push_str("\">")
+    out.push_u64(pct)
+    out.push_str("</text></svg><div class=\"gauge-title\">")
+    out.push_str(escape_html(cat.title))
+    out.push_str("</div><div class=\"gauge-meta\">")
+    out.push_u64(cat.passed)
+    out.push_str(" pass &middot; ")
+    out.push_u64(cat.warnings)
+    out.push_str(" warn &middot; ")
+    out.push_u64(cat.failed)
+    out.push_str(" fail</div></a>")
+}
+
+fn push_audit_card(mut out: std.bytes.Bytes, a: AuditResult) {
+    let status = audit_status_key(a)
+    let badge_text: str = ""
+    let dot_color: str = "#8a94a6"
+    match a.outcome {
+        .Scored { score } => {
+            let pct = score_to_pct_u64(score)
+            dot_color = score_band_color(pct)
+            let buf: str = ""
+            std.text.push_u64(mut buf, pct)
+            badge_text = buf
+        }
+        .NotApplicable => {
+            badge_text = "N/A"
+        }
+        .Informative => {
+            badge_text = "INFO"
+        }
+        .Error { .. } => {
+            dot_color = "#ff4e42"
+            badge_text = "ERR"
+        }
+    }
+
+    out.push_str("<details class=\"audit-item\" data-status=\"")
+    out.push_str(status)
+    out.push_str("\"")
+    if status == "failed" {
+        out.push_str(" open")
+    }
+    out.push_str("><summary class=\"audit-summary\"><span class=\"dot\" style=\"background:")
+    out.push_str(dot_color)
+    out.push_str("\"></span><span class=\"audit-title\">")
+    out.push_str(escape_html(a.title))
+    out.push_str("</span>")
+    if !a.display_value.is_empty() {
+        out.push_str("<span class=\"audit-val\">")
+        out.push_str(escape_html(a.display_value))
+        out.push_str("</span>")
+    }
+    out.push_str("<span class=\"audit-badge\" style=\"border-color:")
+    out.push_str(dot_color)
+    out.push_str(";color:")
+    out.push_str(dot_color)
+    out.push_str("\">")
+    out.push_str(badge_text)
+    out.push_str("</span></summary><div class=\"audit-body\"><div class=\"audit-id\">")
+    out.push_str(escape_html(a.id))
+    out.push_str(" &middot; ")
+    out.push_str(escape_html(display_mode_str(a.display_mode)))
+    out.push_str("</div>")
+    if !a.description.is_empty() {
+        out.push_str("<p class=\"audit-desc\">")
+        out.push_str(escape_html(a.description))
+        out.push_str("</p>")
+    }
+    match a.outcome {
+        .Error { message } => {
+            out.push_str("<p class=\"audit-err\">Error: ")
+            out.push_str(escape_html(message))
+            out.push_str("</p>")
+        }
+        _ => {}
+    }
+    if a.findings.len() > 0 {
+        out.push_str("<table class=\"findings\"><thead><tr><th>Label</th><th>Detail</th><th>Value</th></tr></thead><tbody>")
+        let n = a.findings.len()
+        for i in 0..n {
+            let f = a.findings[i]
+            out.push_str("<tr><td>")
+            out.push_str(escape_html(f.label))
+            out.push_str("</td><td><code>")
+            out.push_str(escape_html(f.detail))
+            out.push_str("</code></td><td>")
+            out.push_str(escape_html(f.value))
+            out.push_str("</td></tr>")
+        }
+        out.push_str("</tbody></table>")
+    }
+    out.push_str("</div></details>")
+}
+
+fn push_audit_group(
+    mut out: std.bytes.Bytes,
+    title: str,
+    status_filter: str,
+    cat_id: CategoryId,
+    audits: Vec<AuditResult>,
+    default_open: bool
+) {
+    let count: u64 = 0
+    let total = audits.len()
+    for i in 0..total {
+        let a = audits[i]
+        if a.category == cat_id && audit_status_key(a) == status_filter {
+            count += 1
+        }
+    }
+    if count == 0 {
+        return
+    }
+    out.push_str("<details class=\"audit-group\" data-group-status=\"")
+    out.push_str(status_filter)
+    out.push_str("\"")
+    if default_open {
+        out.push_str(" open")
+    }
+    out.push_str("><summary class=\"group-summary\">")
+    out.push_str(escape_html(title))
+    out.push_str(" (")
+    out.push_u64(count)
+    out.push_str(")</summary><div class=\"group-list\">")
+    for i in 0..total {
+        let a = audits[i]
+        if a.category == cat_id && audit_status_key(a) == status_filter {
+            push_audit_card(mut out, a)
+        }
+    }
+    out.push_str("</div></details>")
+}
+
+/// Renders a self-contained, XSS-safe HTML5 report viewer with SVG score gauges,
+/// light/dark theme toggle, category filter controls, and collapsible audit tables.
+pub fn render_html_report(report: AuditReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(16384)
+    let display_url = if report.final_url.is_empty() {
+        report.requested_url.clone()
+    } else {
+        report.final_url.clone()
+    }
+    let ff_label = match report.form_factor {
+        .Mobile => "Mobile"
+        .Desktop => "Desktop"
+    }
+    let ver = if report.pharos_version.is_empty() {
+        "0.1.0"
+    } else {
+        report.pharos_version.clone()
+    }
+
+    out.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    out.push_str("<title>Pharos Report &mdash; ")
+    out.push_str(escape_html(display_url))
+    out.push_str("</title><style>")
+    out.push_str(":root{--bg:#f8f9fb;--surface:#ffffff;--border:#e2e6ee;--text:#18202c;--muted:#5c677d;--code:#f1f3f8;--pass:#0cce6b;--warn:#ffa400;--fail:#ff4e42}")
+    out.push_str("@media (prefers-color-scheme:dark){:root:not([data-theme=\"light\"]){--bg:#0f141c;--surface:#161d29;--border:#273144;--text:#eef2f8;--muted:#98a4b8;--code:#1e2736}}")
+    out.push_str(":root[data-theme=\"dark\"]{--bg:#0f141c;--surface:#161d29;--border:#273144;--text:#eef2f8;--muted:#98a4b8;--code:#1e2736}")
+    out.push_str("*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--text);line-height:1.5}")
+    out.push_str(".wrap{max-width:1080px;margin:0 auto;padding:24px 20px 64px}")
+    out.push_str("header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:16px;padding-bottom:20px;border-bottom:1px solid var(--border)}")
+    out.push_str(".brand{font-size:13px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}")
+    out.push_str("h1{margin:4px 0 8px;font-size:22px;word-break:break-all}h1 a{color:var(--text);text-decoration:none}h1 a:hover{text-decoration:underline}")
+    out.push_str(".meta{display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:13px;color:var(--muted)}")
+    out.push_str(".badge{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:600;font-size:12px;background:var(--code);border:1px solid var(--border);color:var(--text)}")
+    out.push_str(".btn{cursor:pointer;border:1px solid var(--border);background:var(--surface);color:var(--text);padding:6px 12px;border-radius:8px;font-size:13px;font-weight:600}")
+    out.push_str(".btn.active{background:var(--text);color:var(--bg);border-color:var(--text)}")
+    out.push_str(".gauges{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:16px;margin:24px 0}")
+    out.push_str(".gauge-card{display:flex;flex-direction:column;align-items:center;padding:20px 14px;background:var(--surface);border:1px solid var(--border);border-radius:14px;text-decoration:none;color:var(--text);transition:transform .12s ease}")
+    out.push_str(".gauge-card:hover{transform:translateY(-2px)}")
+    out.push_str(".gauge{transform:rotate(-90deg)}.gauge-bg{fill:none;stroke:var(--border);stroke-width:8}.gauge-arc{fill:none;stroke-width:8;stroke-linecap:round}")
+    out.push_str(".gauge-text{transform:rotate(90deg);transform-origin:60px 60px;font-size:28px;font-weight:700}")
+    out.push_str(".gauge-title{margin-top:10px;font-weight:700;font-size:15px}.gauge-meta{margin-top:4px;font-size:12px;color:var(--muted)}")
+    out.push_str(".filters{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 24px}")
+    out.push_str(".cat-section{margin-top:28px;padding:20px;background:var(--surface);border:1px solid var(--border);border-radius:14px}")
+    out.push_str(".cat-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.cat-header h2{margin:0;font-size:18px}")
+    out.push_str(".audit-group{margin:10px 0}.group-summary{cursor:pointer;font-weight:700;font-size:14px;color:var(--muted);padding:6px 0}")
+    out.push_str(".audit-item{border:1px solid var(--border);border-radius:10px;margin:8px 0;background:var(--bg)}")
+    out.push_str(".audit-summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:10px;padding:10px 14px;font-size:14px}")
+    out.push_str(".dot{width:10px;height:10px;border-radius:50%;flex:0 0 auto}.audit-title{font-weight:600;flex:1 1 auto}.audit-val{font-size:13px;color:var(--muted);font-weight:600}")
+    out.push_str(".audit-badge{font-size:11px;font-weight:700;padding:1px 8px;border-radius:999px;border:1px solid}")
+    out.push_str(".audit-body{padding:0 14px 14px 34px;font-size:13px}.audit-id{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted);margin-bottom:6px}")
+    out.push_str(".audit-desc{margin:4px 0 10px;color:var(--muted)}.audit-err{margin:6px 0;color:var(--fail);font-weight:600}")
+    out.push_str(".findings{width:100%;border-collapse:collapse;margin-top:8px;font-size:12px}.findings th,.findings td{text-align:left;padding:6px 8px;border-top:1px solid var(--border);vertical-align:top;word-break:break-word}")
+    out.push_str(".findings th{color:var(--muted);font-weight:600}.findings code{background:var(--code);padding:1px 4px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}")
+    out.push_str(".hidden{display:none!important}footer{margin-top:36px;text-align:center;font-size:12px;color:var(--muted)}")
+    out.push_str("</style></head><body><div class=\"wrap\"><header><div><div class=\"brand\">Pharos v")
+    out.push_str(escape_html(ver))
+    out.push_str(" &middot; Lighthouse ")
+    out.push_str(escape_html(if report.lighthouse_compat_version.is_empty() { "12.3.0" } else { report.lighthouse_compat_version }))
+    out.push_str(" Compat</div><h1>")
+    if is_safe_http_url(display_url) {
+        out.push_str("<a href=\"")
+        out.push_str(escape_html(display_url))
+        out.push_str("\" rel=\"noopener noreferrer\" target=\"_blank\">")
+        out.push_str(escape_html(display_url))
+        out.push_str("</a>")
+    } else {
+        out.push_str("<span>")
+        out.push_str(escape_html(display_url))
+        out.push_str("</span>")
+    }
+    out.push_str("</h1><div class=\"meta\"><span class=\"badge\">")
+    out.push_str(ff_label)
+    out.push_str("</span><span>Fetched: ")
+    out.push_str(escape_html(report.fetch_time_iso))
+    out.push_str("</span><span>Elapsed: ")
+    out.push_str(fmt_f64_1(report.elapsed_ms))
+    out.push_str(" ms</span></div></div>")
+    out.push_str("<button type=\"button\" class=\"btn\" id=\"theme-toggle\" aria-label=\"Toggle color theme\">Toggle Theme</button></header>")
+
+    // Circular SVG score gauges
+    out.push_str("<section class=\"gauges\" aria-label=\"Category Scores\">")
+    let n_cats = report.categories.len()
+    for ci in 0..n_cats {
+        push_gauge_card(mut out, report.categories[ci])
+    }
+    out.push_str("</section>")
+
+    // Filter bar
+    out.push_str("<div class=\"filters\" role=\"toolbar\" aria-label=\"Filter audits\">")
+    out.push_str("<button type=\"button\" class=\"btn active\" data-filter=\"all\">All</button>")
+    out.push_str("<button type=\"button\" class=\"btn\" data-filter=\"failed\">Failed</button>")
+    out.push_str("<button type=\"button\" class=\"btn\" data-filter=\"warning\">Warnings</button>")
+    out.push_str("<button type=\"button\" class=\"btn\" data-filter=\"passed\">Passed</button>")
+    out.push_str("<button type=\"button\" class=\"btn\" data-filter=\"na\">N/A</button>")
+    out.push_str("</div>")
+
+    // Category sections
+    for ci in 0..n_cats {
+        let cat = report.categories[ci]
+        let pct = score_to_pct_u64(cat.score)
+        let color = score_band_color(pct)
+        out.push_str("<section class=\"cat-section\" id=\"cat-")
+        out.push_str(escape_html(category_id_str(cat.id)))
+        out.push_str("\"><div class=\"cat-header\"><h2>")
+        out.push_str(escape_html(cat.title))
+        out.push_str("</h2><span class=\"audit-badge\" style=\"border-color:")
+        out.push_str(color)
+        out.push_str(";color:")
+        out.push_str(color)
+        out.push_str("\">")
+        out.push_u64(pct)
+        out.push_str(" / 100</span></div>")
+
+        push_audit_group(mut out, "Failed Audits", "failed", cat.id, report.audits, true)
+        push_audit_group(mut out, "Warnings & Opportunities", "warning", cat.id, report.audits, true)
+        push_audit_group(mut out, "Passed Audits", "passed", cat.id, report.audits, false)
+        push_audit_group(mut out, "Informative", "info", cat.id, report.audits, false)
+        push_audit_group(mut out, "Not Applicable", "na", cat.id, report.audits, false)
+
+        out.push_str("</section>")
+    }
+
+    out.push_str("<footer>Generated locally by Pharos &mdash; zero external scripts or fonts.</footer></div>")
+    out.push_str("<script>(function(){var r=document.documentElement,t=document.getElementById('theme-toggle');")
+    out.push_str("if(t){t.addEventListener('click',function(){var cur=r.getAttribute('data-theme');")
+    out.push_str("if(!cur){cur=window.matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light';}")
+    out.push_str("r.setAttribute('data-theme',cur==='dark'?'light':'dark');});}")
+    out.push_str("var btns=document.querySelectorAll('[data-filter]');")
+    out.push_str("btns.forEach(function(b){b.addEventListener('click',function(){")
+    out.push_str("var f=b.getAttribute('data-filter');")
+    out.push_str("btns.forEach(function(x){x.classList.toggle('active',x===b);});")
+    out.push_str("document.querySelectorAll('.audit-group').forEach(function(g){")
+    out.push_str("var st=g.getAttribute('data-group-status');")
+    out.push_str("var show=(f==='all'||st===f);g.classList.toggle('hidden',!show);")
+    out.push_str("if(show&&f!=='all'){g.open=true;}});});});})();</script></body></html>")
+
+    bytes_to_str(out)
+}

@@ -1,0 +1,171 @@
+namespace pharos_core
+
+priv fn bp_find(audits: Vec<AuditResult>, id: str) -> AuditResult {
+    let i: u64 = 0
+    while i < audits.len() {
+        if audits[i].id == id {
+            return audits[i].clone()
+        }
+        i += 1
+    }
+    make_na_audit("MISSING", "", "", .BestPractices, 0)
+}
+
+priv fn bp_passed(audits: Vec<AuditResult>, id: str) -> bool {
+    if outcome_score(bp_find(audits, id).outcome) is .Some(s) {
+        s >= 0.99
+    } else {
+        false
+    }
+}
+
+priv fn bp_failed(audits: Vec<AuditResult>, id: str) -> bool {
+    if outcome_score(bp_find(audits, id).outcome) is .Some(s) {
+        s < 0.5
+    } else {
+        false
+    }
+}
+
+test "run_bp_audits returns all 22 audits and passes hardened modern HTTPS site" {
+    let snap = empty_snapshot("https://secure.example.com/")
+    snap.is_https = true
+    snap.redirects_http_to_https = true
+    snap.has_valid_source_maps = true
+    snap.headers = [
+        HeaderEntry { name: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains; preload" },
+        HeaderEntry { name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'nonce-abc123'; frame-ancestors 'none'; require-trusted-types-for 'script'" },
+        HeaderEntry { name: "Cross-Origin-Opener-Policy", value: "same-origin" },
+        HeaderEntry { name: "X-Frame-Options", value: "DENY" },
+        HeaderEntry { name: "Content-Type", value: "text/html; charset=utf-8" },
+    ]
+    snap.html = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Secure App</title>
+  <script src="https://cdn.example.com/react.production.min.js"></script>
+</head>
+<body>
+  <main>
+    <img src="https://cdn.example.com/photo.webp" alt="Photo" width="400" height="200">
+    <input id="pw" type="password" name="pw">
+  </main>
+</body>
+</html>
+"""
+    let enriched = enrich_snapshot_from_html(snap)
+    enriched.dom.images[0].natural_width = 800
+    enriched.dom.images[0].natural_height = 400
+    enriched.dom.images[0].displayed_width = 400
+    enriched.dom.images[0].displayed_height = 200
+
+    let audits = run_bp_audits(enriched)
+    assert audits.len() == 22
+    assert bp_passed(audits, "is-on-https")
+    assert bp_passed(audits, "redirects-http")
+    assert bp_passed(audits, "csp-xss")
+    assert bp_passed(audits, "hsts")
+    assert bp_passed(audits, "coop")
+    assert bp_passed(audits, "xfo-or-frame-ancestors")
+    assert bp_passed(audits, "trusted-types")
+    assert bp_passed(audits, "no-vulnerable-libraries")
+    assert bp_passed(audits, "geolocation-on-start")
+    assert bp_passed(audits, "errors-in-console")
+    assert bp_passed(audits, "inspector-issues")
+    assert bp_passed(audits, "deprecations")
+    assert bp_passed(audits, "doctype")
+    assert bp_passed(audits, "charset")
+    assert bp_passed(audits, "valid-source-maps")
+    assert bp_passed(audits, "paste-preventing-inputs")
+    assert bp_passed(audits, "unsized-images")
+    assert bp_passed(audits, "image-aspect-ratio")
+    assert bp_passed(audits, "image-size-responsive")
+    assert bp_passed(audits, "notification-on-start")
+    assert bp_passed(audits, "third-party-cookies")
+    let js_a = bp_find(audits, "js-libraries")
+    assert js_a.display_mode == .Informative
+    assert js_a.findings.len() == 1
+}
+
+test "run_bp_audits catches security, browser health, and media violations" {
+    let snap = empty_snapshot("http://insecure.example.com/")
+    snap.is_https = false
+    snap.redirects_http_to_https = false
+    snap.has_valid_source_maps = false
+    snap.geolocation_on_start = true
+    snap.notification_on_start = true
+    snap.third_party_cookies = 3
+    snap.console_issues = [ConsoleIssue { source: "javascript", level: "error", text: "TypeError: x is null", url: "https://x/app.js" }]
+    snap.inspector_issues = ["SameSiteCookieIssue"]
+    snap.deprecations = ["UnloadHandler"]
+    snap.headers = [
+        HeaderEntry { name: "Strict-Transport-Security", value: "max-age=600" },
+        HeaderEntry { name: "Content-Security-Policy", value: "script-src 'unsafe-inline' 'unsafe-eval'" },
+    ]
+    snap.html = """
+<html>
+<head>
+  <script src="https://cdn.example.com/lodash-4.17.15.min.js"></script>
+</head>
+<body>
+  <img src="/stretched.png">
+  <input id="cc" type="text" onpaste="return false">
+</body>
+</html>
+"""
+    let enriched = enrich_snapshot_from_html(snap)
+    enriched.dom.images[0].natural_width = 100
+    enriched.dom.images[0].natural_height = 100
+    enriched.dom.images[0].displayed_width = 400
+    enriched.dom.images[0].displayed_height = 200
+
+    let audits = run_bp_audits(enriched)
+    assert audits.len() == 22
+    assert bp_failed(audits, "is-on-https")
+    assert bp_failed(audits, "redirects-http")
+    assert bp_failed(audits, "csp-xss")
+    assert bp_failed(audits, "hsts")
+    assert bp_failed(audits, "coop")
+    assert bp_failed(audits, "xfo-or-frame-ancestors")
+    assert bp_failed(audits, "trusted-types")
+    assert bp_failed(audits, "no-vulnerable-libraries")
+    assert bp_failed(audits, "geolocation-on-start")
+    assert bp_failed(audits, "errors-in-console")
+    assert bp_failed(audits, "inspector-issues")
+    assert bp_failed(audits, "deprecations")
+    assert bp_failed(audits, "doctype")
+    assert bp_failed(audits, "charset")
+    assert bp_failed(audits, "valid-source-maps")
+    assert bp_failed(audits, "paste-preventing-inputs")
+    assert bp_failed(audits, "unsized-images")
+    assert bp_failed(audits, "image-aspect-ratio")
+    assert bp_failed(audits, "image-size-responsive")
+    assert bp_failed(audits, "notification-on-start")
+    assert bp_failed(audits, "third-party-cookies")
+}
+
+test "run_bp_audits fails is-on-https on mixed content and accepts CSP frame-ancestors" {
+    let snap = empty_snapshot("https://example.com/")
+    snap.is_https = true
+    snap.headers = [
+        HeaderEntry { name: "Content-Security-Policy", value: "script-src 'strict-dynamic' 'unsafe-inline'; frame-ancestors 'self'" },
+        HeaderEntry { name: "Content-Type", value: "text/html; charset=utf-8" },
+    ]
+    snap.html = """
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Mixed</title></head>
+<body><img src="http://cdn.insecure.test/pic.jpg" alt="Pic" width="200" height="100"></body>
+</html>
+"""
+    let enriched = enrich_snapshot_from_html(snap)
+    let audits = run_bp_audits(enriched)
+    assert audits.len() == 22
+    assert bp_failed(audits, "is-on-https")
+    assert bp_passed(audits, "csp-xss")
+    assert bp_passed(audits, "xfo-or-frame-ancestors")
+    assert bp_passed(audits, "charset")
+}
+

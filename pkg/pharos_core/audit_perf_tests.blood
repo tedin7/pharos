@@ -1,0 +1,323 @@
+namespace pharos_core
+
+fn perf_find_audit(audits: Vec<AuditResult>, id: str) -> Option<AuditResult> {
+    for i in 0..audits.len() {
+        if audits[i].id == id {
+            return .Some(audits[i].clone())
+        }
+    }
+    .None
+}
+
+fn perf_audit_score_or(audits: Vec<AuditResult>, id: str, fb: f64) -> f64 {
+    if perf_find_audit(audits, id) is .Some(a) {
+        outcome_score(a.outcome) ?? fb
+    } else {
+        fb
+    }
+}
+
+test "audit_perf_returns_all_30_audits_with_official_weights" {
+    let snap = empty_snapshot("https://fast.example.com/")
+    snap.trace.has_trace = true
+    snap.trace.ttfb_ms = 120.0
+    snap.trace.fcp_ms = 600.0
+    snap.trace.lcp_ms = 900.0
+    snap.trace.lcp_selector = "H1.hero"
+    snap.trace.speed_index_ms = 750.0
+    snap.trace.tbt_ms = 10.0
+    snap.trace.tti_ms = 1000.0
+    snap.trace.max_potential_fid_ms = 20.0
+    snap.trace.cls = 0.01
+    snap.dom.total_nodes = 180
+    snap.dom.max_depth = 10
+    snap.dom.max_children = 12
+
+    let cfg = default_config()
+    cfg.throttling = .Provided
+    let audits = run_perf_audits(snap, cfg)
+
+    assert audits.len() == 30
+
+    // Verify exact official Lighthouse v12/13 weights sum to 100
+    let total_weight: u64 = 0
+    for i in 0..audits.len() {
+        assert audits[i].category == .Performance
+        total_weight += audits[i].weight
+    }
+    assert total_weight == 100
+
+    let .Some(fcp) = perf_find_audit(audits, "first-contentful-paint") else { assert false; return }
+    let .Some(lcp) = perf_find_audit(audits, "largest-contentful-paint") else { assert false; return }
+    let .Some(tbt) = perf_find_audit(audits, "total-blocking-time") else { assert false; return }
+    let .Some(cls) = perf_find_audit(audits, "cumulative-layout-shift") else { assert false; return }
+    let .Some(si) = perf_find_audit(audits, "speed-index") else { assert false; return }
+    let .Some(ttfb) = perf_find_audit(audits, "server-response-time") else { assert false; return }
+
+    assert fcp.weight == 10
+    assert lcp.weight == 25
+    assert tbt.weight == 30
+    assert cls.weight == 25
+    assert si.weight == 10
+    assert ttfb.weight == 0
+
+    let cs = compute_category_score(audits, .Performance)
+    assert cs.score >= 0.95
+}
+
+test "audit_perf_detects_all_opportunities_and_diagnostics" {
+    let snap = empty_snapshot("https://heavy.example.com/")
+    snap.redirect_count = 2
+    snap.requests = [
+        NetworkRequest {
+            url: "https://heavy.example.com/"
+            resource_type: "Document"
+            mime_type: "text/html"
+            status_code: 200
+            protocol: "h2"
+            start_ms: 0.0
+            response_start_ms: 900.0
+            end_ms: 1100.0
+            transfer_bytes: 120000
+            decoded_bytes: 120000
+            is_render_blocking: false
+            is_third_party: false
+            is_https: true
+            cache_max_age_sec: 0
+            content_encoding: ""
+            initiator_url: ""
+            priority: "VeryHigh"
+        }
+        NetworkRequest {
+            url: "https://heavy.example.com/blocking.css"
+            resource_type: "Stylesheet"
+            mime_type: "text/css"
+            status_code: 200
+            protocol: "h2"
+            start_ms: 900.0
+            response_start_ms: 1100.0
+            end_ms: 1600.0
+            transfer_bytes: 80000
+            decoded_bytes: 80000
+            is_render_blocking: true
+            is_third_party: false
+            is_https: true
+            cache_max_age_sec: 60
+            content_encoding: "identity"
+            initiator_url: "https://heavy.example.com/"
+            priority: "VeryHigh"
+        }
+        NetworkRequest {
+            url: "https://cdn.thirdparty.io/bundle.js"
+            resource_type: "Script"
+            mime_type: "application/javascript"
+            status_code: 200
+            protocol: "h2"
+            start_ms: 1000.0
+            response_start_ms: 1300.0
+            end_ms: 2500.0
+            transfer_bytes: 3200000
+            decoded_bytes: 3500000
+            is_render_blocking: true
+            is_third_party: true
+            is_https: true
+            cache_max_age_sec: 0
+            content_encoding: ""
+            initiator_url: "https://heavy.example.com/"
+            priority: "High"
+        }
+    ]
+    snap.coverage = CoverageSummary {
+        css_total_bytes: 100000
+        css_unused_bytes: 85000
+        js_total_bytes: 500000
+        js_unused_bytes: 350000
+        entries: [
+            CoverageEntry { url: "https://heavy.example.com/blocking.css", kind: "css", total_bytes: 100000, unused_bytes: 85000 }
+            CoverageEntry { url: "https://cdn.thirdparty.io/bundle.js", kind: "js", total_bytes: 500000, unused_bytes: 350000 }
+        ]
+    }
+    snap.dom.total_nodes = 2200
+    snap.dom.max_depth = 40
+    snap.dom.max_children = 90
+    snap.dom.font_face_without_display = 3
+    snap.dom.unminified_inline_css_bytes = 30000
+    snap.dom.unminified_inline_js_bytes = 60000
+    snap.dom.images = [
+        ImageInfo {
+            src: "https://heavy.example.com/hero.jpg"
+            alt: "Hero"
+            has_alt: true
+            has_width: true
+            has_height: true
+            width_attr: 400
+            height_attr: 300
+            natural_width: 2000
+            natural_height: 1500
+            displayed_width: 400
+            displayed_height: 300
+            loading: "eager"
+            fetch_priority: "high"
+            is_offscreen: false
+            format: "jpeg"
+            transfer_bytes: 2500000
+        }
+        ImageInfo {
+            src: "https://heavy.example.com/footer.png"
+            alt: "Footer"
+            has_alt: true
+            has_width: true
+            has_height: true
+            width_attr: 600
+            height_attr: 400
+            natural_width: 600
+            natural_height: 400
+            displayed_width: 600
+            displayed_height: 400
+            loading: ""
+            fetch_priority: ""
+            is_offscreen: true
+            format: "png"
+            transfer_bytes: 400000
+        }
+    ]
+    snap.trace.has_trace = true
+    snap.trace.cls = 0.35
+    snap.trace.layout_shifts = [
+        LayoutShiftEntry { start_ms: 1200.0, value: 0.35, had_recent_input: false, selector: "DIV.ad" }
+    ]
+
+    let cfg = default_config()
+    let audits = run_perf_audits(snap, cfg)
+    assert audits.len() == 30
+
+    // Verify each opportunity & diagnostic triggers low score and findings
+    assert perf_audit_score_or(audits, "render-blocking-resources", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "unused-css-rules", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "unused-javascript", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "modern-image-formats", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "uses-optimized-images", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "uses-responsive-images", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "offscreen-images", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "uses-text-compression", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "unminified-css", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "unminified-javascript", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "redirects", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "uses-rel-preconnect", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "dom-size", 1.0) < 0.5
+    assert perf_audit_score_or(audits, "total-byte-weight", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "uses-long-cache-ttl", 1.0) < 0.9
+    assert perf_audit_score_or(audits, "font-display", 1.0) == 0.0
+
+    // Informative diagnostics have populated findings
+    let .Some(tp) = perf_find_audit(audits, "third-party-summary") else { assert false; return }
+    assert tp.findings.len() == 1
+    let .Some(ls) = perf_find_audit(audits, "layout-shifts") else { assert false; return }
+    assert ls.findings.len() == 1
+
+    // Overall category score must reflect poor performance
+    let cs = compute_category_score(audits, .Performance)
+    assert cs.score < 0.5
+}
+
+test "audit_perf_exact_30_ids_and_mobile_vs_desktop_throttling" {
+    let snap = empty_snapshot("https://site.example.com/")
+    snap.requests = [
+        NetworkRequest {
+            url: "https://site.example.com/"
+            resource_type: "Document"
+            mime_type: "text/html"
+            status_code: 200
+            protocol: "h2"
+            start_ms: 0.0
+            response_start_ms: 100.0
+            end_ms: 150.0
+            transfer_bytes: 25000
+            decoded_bytes: 75000
+            is_render_blocking: false
+            is_third_party: false
+            is_https: true
+            cache_max_age_sec: 0
+            content_encoding: "br"
+            initiator_url: ""
+            priority: "VeryHigh"
+        }
+        NetworkRequest {
+            url: "https://site.example.com/main.css"
+            resource_type: "Stylesheet"
+            mime_type: "text/css"
+            status_code: 200
+            protocol: "h2"
+            start_ms: 100.0
+            response_start_ms: 130.0
+            end_ms: 200.0
+            transfer_bytes: 40000
+            decoded_bytes: 160000
+            is_render_blocking: true
+            is_third_party: false
+            is_https: true
+            cache_max_age_sec: 31536000
+            content_encoding: "br"
+            initiator_url: "https://site.example.com/"
+            priority: "VeryHigh"
+        }
+    ]
+    snap.trace.has_trace = true
+    snap.trace.fcp_ms = 250.0
+    snap.trace.lcp_ms = 500.0
+    snap.trace.cls = 0.02
+
+    let cfg_mob = default_config()
+    cfg_mob.form_factor = .Mobile
+    cfg_mob.throttling = .Simulated
+    let audits_mob = run_perf_audits(snap, cfg_mob)
+
+    let cfg_desk = default_config()
+    cfg_desk.form_factor = .Desktop
+    cfg_desk.throttling = .Simulated
+    let audits_desk = run_perf_audits(snap, cfg_desk)
+
+    assert audits_mob.len() == 30
+    assert audits_desk.len() == 30
+
+    let expected_ids: Vec<str> = [
+        "first-contentful-paint"
+        "largest-contentful-paint"
+        "total-blocking-time"
+        "cumulative-layout-shift"
+        "speed-index"
+        "server-response-time"
+        "interactive"
+        "max-potential-fid"
+        "first-meaningful-paint"
+        "mainthread-work-breakdown"
+        "render-blocking-resources"
+        "unused-css-rules"
+        "unused-javascript"
+        "modern-image-formats"
+        "uses-optimized-images"
+        "uses-responsive-images"
+        "offscreen-images"
+        "uses-text-compression"
+        "unminified-css"
+        "unminified-javascript"
+        "redirects"
+        "uses-rel-preconnect"
+        "dom-size"
+        "bootup-time"
+        "total-byte-weight"
+        "uses-long-cache-ttl"
+        "third-party-summary"
+        "largest-contentful-paint-element"
+        "layout-shifts"
+        "font-display"
+    ]
+    for i in 0..expected_ids.len() {
+        assert perf_find_audit(audits_mob, expected_ids[i]).is_some()
+    }
+
+    // Simulated Slow 4G mobile FCP must exceed simulated Desktop FCP
+    let .Some(fcp_mob) = perf_find_audit(audits_mob, "first-contentful-paint") else { assert false; return }
+    let .Some(fcp_desk) = perf_find_audit(audits_desk, "first-contentful-paint") else { assert false; return }
+    assert fcp_mob.numeric_value > fcp_desk.numeric_value
+}

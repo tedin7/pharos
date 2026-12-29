@@ -1,0 +1,663 @@
+namespace pharos_cli
+
+fn mcp_bytes_to_str(b: std.bytes.Bytes) -> str {
+    b.to_str() catch {
+        std.Malformed { .. } => {
+            let fb = std.text.Builder.with_capacity(b.len())
+            fb.push_utf8_lossy(b.view_of())
+            fb.finish()
+        }
+    }
+}
+
+fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s))
+}
+
+fn push_json_f64(mut out: std.bytes.Bytes, x: f64) {
+    if x.is_nan() || x.is_infinite() {
+        out.push_str("0")
+        return
+    }
+    let clean = if x == 0.0 { 0.0 } else { x }
+    let buf: str = ""
+    std.text.push_f64_shortest(mut buf, clean)
+    out.push_str(buf)
+}
+
+fn push_category_scores_json(mut out: std.bytes.Bytes, report: pharos_core.AuditReport) {
+    out.push_str("{\"performance\":")
+    push_json_f64(mut out, pharos_core.category_score_value(report, .Performance))
+    out.push_str(",\"accessibility\":")
+    push_json_f64(mut out, pharos_core.category_score_value(report, .Accessibility))
+    out.push_str(",\"best-practices\":")
+    push_json_f64(mut out, pharos_core.category_score_value(report, .BestPractices))
+    out.push_str(",\"seo\":")
+    push_json_f64(mut out, pharos_core.category_score_value(report, .Seo))
+    out.push_str("}")
+}
+
+/// Encodes a site crawl and per-page audit reports into a structured JSON summary.
+pub fn encode_crawl_summary_json(
+    crawl: pharos_crawl.CrawlSiteResult,
+    reports: Vec<pharos_core.AuditReport>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\"seedUrl\":")
+    push_json_str(mut out, crawl.seed_url)
+    out.push_str(",\"hasRobotsTxt\":")
+    out.push_str(if crawl.has_robots_txt { "true" } else { "false" })
+    out.push_str(",\"robotsTxtValid\":")
+    out.push_str(if crawl.robots.valid { "true" } else { "false" })
+    out.push_str(",\"sitemapUrlCount\":")
+    out.push_u64(crawl.sitemap_url_count)
+    out.push_str(",\"pagesCrawled\":")
+    out.push_u64(crawl.pages.len())
+
+    out.push_str(",\"pages\":[")
+    let np = crawl.pages.len()
+    for i in 0..np {
+        if i > 0 {
+            out.push_str(",")
+        }
+        let page = crawl.pages[i]
+        out.push_str("{\"url\":")
+        push_json_str(mut out, page.url)
+        out.push_str(",\"finalUrl\":")
+        push_json_str(mut out, page.final_url)
+        out.push_str(",\"statusCode\":")
+        out.push_u64(page.status_code)
+        out.push_str(",\"redirectCount\":")
+        out.push_u64(page.redirect_count)
+        out.push_str(",\"elapsedMs\":")
+        push_json_f64(mut out, page.elapsed_ms)
+        out.push_str(",\"error\":")
+        match page.error {
+            .Some(err_msg) => push_json_str(mut out, err_msg)
+            .None => out.push_str("null")
+        }
+        if i < reports.len() {
+            out.push_str(",\"scores\":")
+            push_category_scores_json(mut out, reports[i])
+        }
+        out.push_str("}")
+    }
+    out.push_str("],\"clusters\":[")
+    let nc = crawl.clusters.len()
+    for i in 0..nc {
+        if i > 0 {
+            out.push_str(",")
+        }
+        let c = crawl.clusters[i]
+        out.push_str("{\"pattern\":")
+        push_json_str(mut out, c.pattern)
+        out.push_str(",\"representativeUrl\":")
+        push_json_str(mut out, c.representative_url)
+        out.push_str(",\"count\":")
+        out.push_u64(c.urls.len())
+        out.push_str(",\"urls\":[")
+        let nu = c.urls.len()
+        for j in 0..nu {
+            if j > 0 {
+                out.push_str(",")
+            }
+            push_json_str(mut out, c.urls[j])
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"cdpTargets\":[")
+    let nt = crawl.cdp_targets.len()
+    for i in 0..nt {
+        if i > 0 {
+            out.push_str(",")
+        }
+        push_json_str(mut out, crawl.cdp_targets[i])
+    }
+    out.push_str("]}")
+    mcp_bytes_to_str(out)
+}
+
+fn jsonrpc_result(id_raw: str, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + 64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_str("}")
+    mcp_bytes_to_str(out)
+}
+
+fn jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 96)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    push_json_str(mut out, message)
+    out.push_str("}}")
+    mcp_bytes_to_str(out)
+}
+
+fn mcp_tool_result(id_raw: str, text: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    push_json_str(mut out, text)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    out.push_str("}}")
+    mcp_bytes_to_str(out)
+}
+
+fn initialize_result_json() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"pharos\",\"version\":")
+    push_json_str(mut out, pharos_core.pharos_version())
+    out.push_str("}}")
+    mcp_bytes_to_str(out)
+}
+
+fn tools_list_json() -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"tools\":[")
+
+    // 1. pharos_audit_html
+    out.push_str("{\"name\":\"pharos_audit_html\",")
+    out.push_str("\"description\":\"Run static Lighthouse v12/13 audits (Performance, Accessibility, Best Practices, SEO) on a raw HTML document and return LHR JSON plus a summary.\",")
+    out.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+    out.push_str("\"html\":{\"type\":\"string\",\"description\":\"Raw HTML document source to audit.\"},")
+    out.push_str("\"url\":{\"type\":\"string\",\"description\":\"Canonical URL associated with the HTML document.\"},")
+    out.push_str("\"form_factor\":{\"type\":\"string\",\"enum\":[\"mobile\",\"desktop\"],\"default\":\"mobile\",\"description\":\"Emulated device form factor.\"}")
+    out.push_str("},\"required\":[\"html\",\"url\"],\"additionalProperties\":false}},")
+
+    // 2. pharos_analyze_trace
+    out.push_str("{\"name\":\"pharos_analyze_trace\",")
+    out.push_str("\"description\":\"Analyze a raw Chrome DevTools performance trace JSON offline and return a Lighthouse-compatible LHR JSON report.\",")
+    out.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+    out.push_str("\"trace_json\":{\"type\":\"string\",\"description\":\"Raw Chrome DevTools trace JSON payload.\"},")
+    out.push_str("\"url\":{\"type\":\"string\",\"description\":\"Optional page URL associated with the trace.\"},")
+    out.push_str("\"form_factor\":{\"type\":\"string\",\"enum\":[\"mobile\",\"desktop\"],\"default\":\"mobile\",\"description\":\"Emulated device form factor.\"}")
+    out.push_str("},\"required\":[\"trace_json\"],\"additionalProperties\":false}},")
+
+    // 3. pharos_crawl_static
+    out.push_str("{\"name\":\"pharos_crawl_static\",")
+    out.push_str("\"description\":\"Perform a Stage 1 static HTTP site crawl (robots.txt, sitemap.xml, BFS) and return per-page Lighthouse scores and route template clusters as JSON.\",")
+    out.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+    out.push_str("\"url\":{\"type\":\"string\",\"description\":\"Seed URL to crawl (must be http:// or https://).\"},")
+    out.push_str("\"max_pages\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500,\"default\":20,\"description\":\"Maximum number of pages to crawl.\"},")
+    out.push_str("\"form_factor\":{\"type\":\"string\",\"enum\":[\"mobile\",\"desktop\"],\"default\":\"mobile\",\"description\":\"Device form factor for scoring.\"}")
+    out.push_str("},\"required\":[\"url\"],\"additionalProperties\":false}},")
+
+    // 4. pharos_compare_reports
+    out.push_str("{\"name\":\"pharos_compare_reports\",")
+    out.push_str("\"description\":\"Compare two Lighthouse/Pharos LHR JSON reports and return a Markdown regression diff with category deltas, regressions, and improvements.\",")
+    out.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+    out.push_str("\"baseline_lhr_json\":{\"type\":\"string\",\"description\":\"Baseline LHR JSON report string.\"},")
+    out.push_str("\"current_lhr_json\":{\"type\":\"string\",\"description\":\"Current LHR JSON report string.\"}")
+    out.push_str("},\"required\":[\"baseline_lhr_json\",\"current_lhr_json\"],\"additionalProperties\":false}}")
+
+    out.push_str("]}")
+    mcp_bytes_to_str(out)
+}
+
+fn parse_mcp_form_factor(args: std.json.Cursor) -> Result<pharos_core.FormFactor, str> {
+    let field_opt = try {
+        args.opt_field("form_factor")?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid 'form_factor' argument")
+    }
+    let .Some(ff_cur) = field_opt else {
+        return .Ok(.Mobile)
+    }
+    let ff_kind = try {
+        ff_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid 'form_factor' argument")
+    }
+    if ff_kind == .Null {
+        return .Ok(.Mobile)
+    }
+    if ff_kind != .Str {
+        return .Err("argument 'form_factor' must be a string ('mobile' or 'desktop')")
+    }
+    let ff_raw = try {
+        ff_cur.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid 'form_factor' string")
+    }
+    let lower = ascii_lower(ff_raw.trim())
+    if lower == "mobile" || lower.is_empty() {
+        .Ok(.Mobile)
+    } else if lower == "desktop" {
+        .Ok(.Desktop)
+    } else {
+        .Err("invalid 'form_factor' value '${ff_raw}' (expected 'mobile' or 'desktop')")
+    }
+}
+
+fn read_required_str_arg(args: std.json.Cursor, key: str) -> Result<str, str> {
+    let field_opt = try {
+        args.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("failed to read argument '${key}'")
+    }
+    let .Some(cur) = field_opt else {
+        return .Err("missing required argument '${key}'")
+    }
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid argument '${key}'")
+    }
+    if kind != .Str {
+        return .Err("argument '${key}' must be a string")
+    }
+    try {
+        .Ok(cur.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid string for argument '${key}'")
+    }
+}
+
+fn read_optional_str_arg(args: std.json.Cursor, key: str, default_val: str) -> Result<str, str> {
+    let field_opt = try {
+        args.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("failed to read argument '${key}'")
+    }
+    let .Some(cur) = field_opt else {
+        return .Ok(default_val.clone())
+    }
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid argument '${key}'")
+    }
+    if kind == .Null {
+        return .Ok(default_val.clone())
+    }
+    if kind != .Str {
+        return .Err("argument '${key}' must be a string")
+    }
+    try {
+        .Ok(cur.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid string for argument '${key}'")
+    }
+}
+
+fn read_optional_u64_arg(args: std.json.Cursor, key: str, default_val: u64) -> Result<u64, str> {
+    let field_opt = try {
+        args.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("failed to read argument '${key}'")
+    }
+    let .Some(cur) = field_opt else {
+        return .Ok(default_val)
+    }
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid argument '${key}'")
+    }
+    if kind == .Null {
+        return .Ok(default_val)
+    }
+    if kind != .Number {
+        return .Err("argument '${key}' must be an integer")
+    }
+    try {
+        .Ok(cur.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .Err("argument '${key}' must be a non-negative integer")
+    }
+}
+
+fn call_tool_audit_html(id_raw: str, args_opt: Option<std.json.Cursor>) -> str {
+    let .Some(args) = args_opt else {
+        return mcp_tool_result(id_raw, "missing required arguments 'html' and 'url'", true)
+    }
+    let html = match read_required_str_arg(args, "html") {
+        .Ok(v) => v
+        .Err(msg) => return mcp_tool_result(id_raw, msg, true)
+    }
+    let url = match read_required_str_arg(args, "url") {
+        .Ok(v) => v
+        .Err(msg) => return mcp_tool_result(id_raw, msg, true)
+    }
+    if url.trim().is_empty() {
+        return mcp_tool_result(id_raw, "argument 'url' must not be empty", true)
+    }
+    let ff = match parse_mcp_form_factor(args) {
+        .Ok(v) => v
+        .Err(msg) => return mcp_tool_result(id_raw, msg, true)
+    }
+
+    let cfg = pharos_core.default_config()
+    cfg.form_factor = ff
+    let report = pharos_core.audit_html_static(html, url, cfg)
+    let summary = pharos_core.render_cli_summary(report, false)
+    let lhr_json = pharos_core.encode_lhr_json(report)
+
+    let out = std.bytes.Bytes.with_capacity(lhr_json.len() + summary.len() + 128)
+    out.push_str("{\"summary\":")
+    push_json_str(mut out, summary)
+    out.push_str(",\"scores\":")
+    push_category_scores_json(mut out, report)
+    out.push_str(",\"lhr\":")
+    out.push_str(lhr_json)
+    out.push_str("}")
+
+    mcp_tool_result(id_raw, mcp_bytes_to_str(out), false)
+}
+
+fn call_tool_analyze_trace(id_raw: str, args_opt: Option<std.json.Cursor>) -> str {
+    let .Some(args) = args_opt else {
+        return mcp_tool_result(id_raw, "missing required argument 'trace_json'", true)
+    }
+    let trace_json = match read_required_str_arg(args, "trace_json") {
+        .Ok(v) => v
+        .Err(msg) => return mcp_tool_result(id_raw, msg, true)
+    }
+    if trace_json.trim().is_empty() {
+        return mcp_tool_result(id_raw, "argument 'trace_json' must not be empty", true)
+    }
+    let url = match read_optional_str_arg(args, "url", "about:blank") {
+        .Ok(v) => v
+        .Err(msg) => return mcp_tool_result(id_raw, msg, true)
+    }
+    let ff = match parse_mcp_form_factor(args) {
+        .Ok(v) => v
+        .Err(msg) => return mcp_tool_result(id_raw, msg, true)
+    }
+
+    let cfg = pharos_core.default_config()
+    cfg.form_factor = ff
+    let report = pharos_core.analyze_chrome_trace(trace_json, url, cfg)
+    let lhr_json = pharos_core.encode_lhr_json(report)
+    mcp_tool_result(id_raw, lhr_json, false)
+}
+
+fn call_tool_crawl_static(
+    id_raw: str,
+    args_opt: Option<std.json.Cursor>,
+) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let .Some(args) = args_opt else {
+        return mcp_tool_result(id_raw, "missing required argument 'url'", true)
+    }
+    let url = match read_required_str_arg(args, "url") {
+        .Ok(v) => v
+        .Err(msg) => return mcp_tool_result(id_raw, msg, true)
+    }
+    let trimmed_url = url.trim()
+    if !trimmed_url.starts_with("http://") && !trimmed_url.starts_with("https://") {
+        return mcp_tool_result(id_raw, "argument 'url' must start with http:// or https://", true)
+    }
+    let max_pages = match read_optional_u64_arg(args, "max_pages", 20) {
+        .Ok(v) => v
+        .Err(msg) => return mcp_tool_result(id_raw, msg, true)
+    }
+    if max_pages == 0 {
+        return mcp_tool_result(id_raw, "argument 'max_pages' must be >= 1", true)
+    }
+    let ff = match parse_mcp_form_factor(args) {
+        .Ok(v) => v
+        .Err(msg) => return mcp_tool_result(id_raw, msg, true)
+    }
+
+    let crawl_cfg = pharos_crawl.default_crawl_config()
+    crawl_cfg.max_pages = max_pages
+    crawl_cfg.cdp_mode = .StaticOnly
+    crawl_cfg.form_factor = ff
+
+    let crawl = pharos_crawl.crawl_site(trimmed_url, crawl_cfg)
+    let audit_cfg = pharos_core.default_config()
+    audit_cfg.form_factor = ff
+
+    let reports: Vec<pharos_core.AuditReport> = []
+    for page in crawl.pages {
+        let snap = pharos_crawl.crawled_page_to_snapshot(page, crawl.robots, crawl.has_robots_txt, ff)
+        let r = pharos_core.run_audit(snap, audit_cfg)
+        reports.push(move r)
+    }
+
+    let summary_json = encode_crawl_summary_json(crawl, reports)
+    mcp_tool_result(id_raw, summary_json, false)
+}
+
+fn call_tool_compare_reports(id_raw: str, args_opt: Option<std.json.Cursor>) -> str {
+    let .Some(args) = args_opt else {
+        return mcp_tool_result(id_raw, "missing required arguments 'baseline_lhr_json' and 'current_lhr_json'", true)
+    }
+    let base_json = match read_required_str_arg(args, "baseline_lhr_json") {
+        .Ok(v) => v
+        .Err(msg) => return mcp_tool_result(id_raw, msg, true)
+    }
+    let curr_json = match read_required_str_arg(args, "current_lhr_json") {
+        .Ok(v) => v
+        .Err(msg) => return mcp_tool_result(id_raw, msg, true)
+    }
+
+    let baseline = try {
+        pharos_core.parse_lhr_summary(base_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            return mcp_tool_result(id_raw, "invalid 'baseline_lhr_json': failed to parse LHR JSON", true)
+        }
+    }
+    let current = try {
+        pharos_core.parse_lhr_summary(curr_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            return mcp_tool_result(id_raw, "invalid 'current_lhr_json': failed to parse LHR JSON", true)
+        }
+    }
+
+    let diff = pharos_core.compare_reports(baseline, current)
+    let md = pharos_core.render_regression_markdown(diff)
+    mcp_tool_result(id_raw, md, false)
+}
+
+fn dispatch_mcp_parsed(
+    root: std.json.Cursor,
+) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.json.Bad } {
+    if root.kind()? != .Object {
+        return .Some(jsonrpc_error("null", -32600, "Invalid Request: expected JSON object"))
+    }
+    let validator = root
+    validator.skip_value()?
+    if !validator.at_end() {
+        return .Some(jsonrpc_error("null", -32700, "Parse error: trailing tokens after JSON object"))
+    }
+
+    let id_opt: Option<str> = match root.opt_field("id")? {
+        .Some(id_cur) => {
+            let raw_bytes = id_cur.raw()?
+            let raw_s = std.text.from_utf8_slice(raw_bytes) catch {
+                std.Malformed { .. } => "null"
+            }
+            .Some(raw_s)
+        }
+        .None => .None
+    }
+
+    let method_opt: Option<str> = match root.opt_field("method")? {
+        .Some(m_cur) => {
+            if m_cur.kind()? != .Str {
+                let id_raw = id_opt ?? "null"
+                return .Some(jsonrpc_error(id_raw, -32600, "Invalid Request: 'method' must be a string"))
+            }
+            .Some(m_cur.as_str()?)
+        }
+        .None => .None
+    }
+
+    let .Some(method) = method_opt else {
+        let id_raw = id_opt ?? "null"
+        return .Some(jsonrpc_error(id_raw, -32600, "Invalid Request: missing 'method'"))
+    }
+
+    // Notifications produce no response per JSON-RPC 2.0 & MCP spec
+    if method == "notifications/initialized" || method.starts_with("notifications/") {
+        return .None
+    }
+    let .Some(id_raw) = id_opt else {
+        return .None
+    }
+
+    if method == "initialize" {
+        return .Some(jsonrpc_result(id_raw, initialize_result_json()))
+    }
+    if method == "ping" {
+        return .Some(jsonrpc_result(id_raw, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(jsonrpc_result(id_raw, tools_list_json()))
+    }
+    if method == "tools/call" {
+        let .Some(params) = root.opt_field("params")? else {
+            return .Some(jsonrpc_error(id_raw, -32602, "Invalid params: missing 'params' object"))
+        }
+        if params.kind()? != .Object {
+            return .Some(jsonrpc_error(id_raw, -32602, "Invalid params: 'params' must be an object"))
+        }
+        let tool_name = match params.opt_field("name")? {
+            .Some(nc) => {
+                if nc.kind()? != .Str {
+                    return .Some(jsonrpc_error(id_raw, -32602, "Invalid params: 'name' must be a string"))
+                }
+                nc.as_str()?
+            }
+            .None => return .Some(jsonrpc_error(id_raw, -32602, "Invalid params: missing tool 'name'"))
+        }
+
+        let args_opt: Option<std.json.Cursor> = match params.opt_field("arguments")? {
+            .Some(ac) => {
+                let ak = ac.kind()?
+                if ak == .Null {
+                    Option.None
+                } else if ak != .Object {
+                    return .Some(mcp_tool_result(id_raw, "invalid 'arguments': expected JSON object", true))
+                } else {
+                    Option.Some(ac)
+                }
+            }
+            .None => Option.None
+        }
+
+        if tool_name == "pharos_audit_html" {
+            return .Some(call_tool_audit_html(id_raw, args_opt))
+        }
+        if tool_name == "pharos_analyze_trace" {
+            return .Some(call_tool_analyze_trace(id_raw, args_opt))
+        }
+        if tool_name == "pharos_crawl_static" {
+            return .Some(call_tool_crawl_static(id_raw, args_opt))
+        }
+        if tool_name == "pharos_compare_reports" {
+            return .Some(call_tool_compare_reports(id_raw, args_opt))
+        }
+        return .Some(mcp_tool_result(id_raw, "Unknown tool: ${tool_name}", true))
+    }
+
+    .Some(jsonrpc_error(id_raw, -32601, "Method not found: ${method}"))
+}
+
+/// Processes a single JSON-RPC 2.0 MCP line and returns an optional response JSON line.
+pub fn handle_mcp_request(
+    line: str,
+) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(raw)
+    try {
+        dispatch_mcp_parsed(root)?
+    } catch {
+        std.json.Bad { .. } => .Some(jsonrpc_error("null", -32700, "Parse error: invalid JSON"))
+    }
+}
+
+fn find_newline_byte(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    for i in 0..n {
+        if data[i] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn decode_line_bytes(slice: [u8]) -> str {
+    let end = slice.len()
+    let trimmed_end = if end > 0 && slice[end - 1] == 13 { end - 1 } else { end }
+    let line_bytes = std.bytes.Bytes.with_capacity(trimmed_end)
+    for i in 0..trimmed_end {
+        line_bytes.push_byte(slice[i])
+    }
+    mcp_bytes_to_str(line_bytes)
+}
+
+fn write_mcp_response(resp: str) -> bool needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(resp.len() + 1)
+    out.push_str(resp)
+    out.push_byte(10)
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Runs the line-delimited JSON-RPC 2.0 MCP server loop on stdin/stdout until EOF.
+pub fn run_mcp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+
+    while true {
+        // Drain all complete newline-terminated lines from buf
+        while true {
+            let nl_opt = find_newline_byte(buf.view_of())
+            let .Some(nl) = nl_opt else {
+                break
+            }
+            let view = buf.view_of()
+            let line = decode_line_bytes(view[0..nl])
+            let rem_len = view.len() - (nl + 1)
+            let next_buf = std.bytes.Bytes.with_capacity(if rem_len > 4096 { rem_len } else { 4096 })
+            if rem_len > 0 {
+                next_buf.push_bytes(view[nl + 1..view.len()])
+            }
+            buf = move next_buf
+
+            if handle_mcp_request(line) is .Some(resp) {
+                if !write_mcp_response(resp) {
+                    return 1
+                }
+            }
+        }
+
+        let n_read = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => return 1
+        }
+        if n_read == 0 {
+            if !buf.is_empty() {
+                let tail = decode_line_bytes(buf.view_of())
+                if handle_mcp_request(tail) is .Some(resp) {
+                    if !write_mcp_response(resp) {
+                        return 1
+                    }
+                }
+            }
+            return 0
+        }
+    }
+
+    0
+}

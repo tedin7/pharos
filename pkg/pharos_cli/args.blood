@@ -1,0 +1,685 @@
+namespace pharos_cli
+
+/// Primary stdout output format for Pharos CLI reports.
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Cli
+    Json
+    Html
+    Sarif
+    Markdown
+}
+
+/// Explicit CLI command state machine (no coupled mode booleans).
+pub enum Command {
+    AuditUrl { url: str }
+    CrawlSite { url: str }
+    AnalyzeTrace { path: str, url: str }
+    AuditHtmlFile { path: str, url: str }
+    CompareFiles { baseline_path: str, current_path: str }
+    McpServer
+    Daemon { port: u16, stop: bool }
+    ShowHelp
+    ShowVersion
+}
+
+/// Per-category CI quality gate thresholds in [0.0, 1.0].
+/// A negative value (default -1.0) means the threshold is unset.
+@derive(Copy)
+pub struct Thresholds {
+    pub perf: f64
+    pub a11y: f64
+    pub bp: f64
+    pub seo: f64
+}
+
+/// Fully parsed and validated CLI options.
+pub struct CliOptions {
+    pub command: Command
+    pub form_factor: pharos_core.FormFactor
+    pub throttling: pharos_core.ThrottlingMode
+    pub cdp_mode: pharos_crawl.CrawlCdpMode
+    pub output: OutputFormat
+    pub json_out: str
+    pub html_out: str
+    pub sarif_out: str
+    pub md_out: str
+    pub compare_path: str
+    pub fail_under: Thresholds
+    pub max_pages: u64
+    pub max_depth: u64
+    pub timeout_ms: u64
+    pub quiet_ms: u64
+    pub runs: u64
+    pub daemon_port: u16
+    pub no_daemon: bool
+    pub chrome_path: str
+    pub no_color: bool
+    pub deep_trace: bool
+}
+
+/// Error returned when CLI arguments are invalid or incomplete.
+pub struct ArgError {
+    pub message: str
+}
+
+/// Returns unset (-1.0) quality gate thresholds for all categories.
+pub fn default_thresholds() -> Thresholds {
+    Thresholds {
+        perf: -1.0
+        a11y: -1.0
+        bp: -1.0
+        seo: -1.0
+    }
+}
+
+/// Returns true if at least one category threshold is configured.
+pub fn has_any_threshold(t: Thresholds) -> bool {
+    t.perf >= 0.0 || t.a11y >= 0.0 || t.bp >= 0.0 || t.seo >= 0.0
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+fn split_flag_eq(arg: str) -> Option<(str, str)> {
+    let idx = try {
+        arg.find("=")?
+    } catch {
+        NotFound { .. } => return .None
+    }
+    let key = arg[0..idx].clone()
+    let val = arg[idx + 1..arg.len()].clone()
+    .Some((key, val))
+}
+
+fn parse_form_factor_value(raw: str) -> pharos_core.FormFactor fails { ArgError } {
+    let v = ascii_lower(raw.trim())
+    if v == "mobile" {
+        return .Mobile
+    }
+    if v == "desktop" {
+        return .Desktop
+    }
+    fail ArgError {
+        message: "invalid --form-factor value '${raw}' (expected mobile or desktop)"
+    }
+}
+
+fn parse_throttling_value(raw: str) -> pharos_core.ThrottlingMode fails { ArgError } {
+    let v = ascii_lower(raw.trim())
+    if v == "simulated" {
+        return .Simulated
+    }
+    if v == "devtools" {
+        return .DevTools
+    }
+    if v == "provided" {
+        return .Provided
+    }
+    fail ArgError {
+        message: "invalid --throttling value '${raw}' (expected simulated, devtools, or provided)"
+    }
+}
+
+fn parse_cdp_mode_value(raw: str) -> pharos_crawl.CrawlCdpMode fails { ArgError } {
+    let v = ascii_lower(raw.trim())
+    if v == "smart" {
+        return .Smart
+    }
+    if v == "all" {
+        return .All
+    }
+    if v == "static-only" || v == "static" || v == "none" {
+        return .StaticOnly
+    }
+    fail ArgError {
+        message: "invalid --cdp value '${raw}' (expected smart, all, or static-only)"
+    }
+}
+
+fn parse_output_format_value(raw: str) -> OutputFormat fails { ArgError } {
+    let v = ascii_lower(raw.trim())
+    if v == "cli" || v == "text" {
+        return .Cli
+    }
+    if v == "json" || v == "lhr" {
+        return .Json
+    }
+    if v == "html" {
+        return .Html
+    }
+    if v == "sarif" {
+        return .Sarif
+    }
+    if v == "md" || v == "markdown" {
+        return .Markdown
+    }
+    fail ArgError {
+        message: "invalid --output value '${raw}' (expected cli, json, lhr, html, sarif, or md)"
+    }
+}
+
+fn parse_u64_flag(flag: str, raw: str) -> u64 fails { ArgError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail ArgError {
+            message: "invalid ${flag} value '${raw}' (expected non-negative integer)"
+        }
+    }
+    try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail ArgError {
+            message: "invalid ${flag} value '${raw}' (expected non-negative integer)"
+        }
+        std.Overflow { .. } => fail ArgError {
+            message: "invalid ${flag} value '${raw}' (integer overflow)"
+        }
+    }
+}
+
+fn normalize_threshold_score(raw: str) -> f64 fails { ArgError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail ArgError {
+            message: "empty threshold score in --fail-under"
+        }
+    }
+    let val = try {
+        std.num.parse_f64(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail ArgError {
+            message: "invalid threshold score '${raw}' in --fail-under"
+        }
+    }
+    if val.is_nan() || val.is_infinite() || val < 0.0 || val > 100.0 {
+        fail ArgError {
+            message: "threshold score '${raw}' out of range (expected 0..100 or 0.0..1.0)"
+        }
+    }
+    if val > 1.0 {
+        val / 100.0
+    } else {
+        val
+    }
+}
+
+fn apply_fail_under_spec(spec: str, mut t: Thresholds) fails { ArgError } {
+    let trimmed_spec = spec.trim()
+    if trimmed_spec.is_empty() {
+        fail ArgError {
+            message: "empty --fail-under specification (expected e.g. perf=80,a11y=90 or all=90)"
+        }
+    }
+    let parts = trimmed_spec.split(",")
+    for part in parts {
+        let entry = part.trim()
+        if entry.is_empty() {
+            fail ArgError {
+                message: "empty entry in --fail-under '${spec}'"
+            }
+        }
+        let .Some((raw_key, raw_val)) = split_flag_eq(entry) else {
+            fail ArgError {
+                message: "invalid --fail-under entry '${entry}' (expected key=value, e.g. perf=80)"
+            }
+        }
+        let key = ascii_lower(raw_key.trim())
+        let score = normalize_threshold_score(raw_val)?
+        if key == "perf" || key == "performance" {
+            t.perf = score
+        } else if key == "a11y" || key == "accessibility" {
+            t.a11y = score
+        } else if key == "bp" || key == "best-practices" || key == "best_practices" {
+            t.bp = score
+        } else if key == "seo" {
+            t.seo = score
+        } else if key == "all" {
+            t.perf = score
+            t.a11y = score
+            t.bp = score
+            t.seo = score
+        } else {
+            fail ArgError {
+                message: "unknown category '${raw_key}' in --fail-under (expected perf, a11y, bp, seo, or all)"
+            }
+        }
+    }
+}
+
+fn require_flag_value(
+    flag: str,
+    inline_val: Option<str>,
+    argv: Vec<str>,
+    mut idx: u64,
+) -> str fails { ArgError } {
+    if inline_val is .Some(v) {
+        return v.clone()
+    }
+    if idx + 1 >= argv.len() {
+        fail ArgError {
+            message: "missing value for ${flag}"
+        }
+    }
+    idx += 1
+    argv[idx].clone()
+}
+
+fn reject_inline_value(flag: str, inline_val: Option<str>) fails { ArgError } {
+    if inline_val is .Some(v) {
+        fail ArgError {
+            message: "flag ${flag} does not accept a value (got '${v}')"
+        }
+    }
+}
+
+priv fn default_options() -> CliOptions {
+    CliOptions {
+        command: .ShowHelp
+        form_factor: .Mobile
+        throttling: .Simulated
+        cdp_mode: .Smart
+        output: .Cli
+        json_out: ""
+        html_out: ""
+        sarif_out: ""
+        md_out: ""
+        compare_path: ""
+        fail_under: default_thresholds()
+        max_pages: 50
+        max_depth: 3
+        timeout_ms: 30000
+        quiet_ms: 0
+        runs: 1
+        daemon_port: 9229
+        no_daemon: false
+        chrome_path: ""
+        no_color: false
+        deep_trace: false
+    }
+}
+
+/// Parses CLI arguments (excluding argv[0], matching std.os.args()) into CliOptions.
+pub fn parse_args(argv: Vec<str>) -> CliOptions fails { ArgError } {
+    let options = default_options()
+    let crawl_flag: bool = false
+    let stop_flag: bool = false
+    let url_override: str = ""
+
+    let positionals: Vec<str> = []
+    let after_double_dash: bool = false
+
+    let i: u64 = 0
+    let n = argv.len()
+    while i < n {
+        let arg = argv[i].clone()
+        if after_double_dash {
+            positionals.push(arg)
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            after_double_dash = true
+            i += 1
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            options.command = .ShowHelp
+            return options
+        }
+        if arg == "-V" || arg == "--version" {
+            options.command = .ShowVersion
+            return options
+        }
+
+        if arg.starts_with("--") {
+            let (flag, inline_val): (str, Option<str>) = match split_flag_eq(arg) {
+                .Some((k, v)) => (k, Option.Some(v))
+                .None => (arg.clone(), Option.None)
+            }
+
+            if flag == "--desktop" {
+                reject_inline_value(flag, inline_val)?
+                options.form_factor = .Desktop
+            } else if flag == "--mobile" {
+                reject_inline_value(flag, inline_val)?
+                options.form_factor = .Mobile
+            } else if flag == "--form-factor" {
+                let v = require_flag_value(flag, inline_val, argv, mut i)?
+                options.form_factor = parse_form_factor_value(v)?
+            } else if flag == "--throttling" {
+                let v = require_flag_value(flag, inline_val, argv, mut i)?
+                options.throttling = parse_throttling_value(v)?
+            } else if flag == "--cdp" {
+                let v = require_flag_value(flag, inline_val, argv, mut i)?
+                options.cdp_mode = parse_cdp_mode_value(v)?
+            } else if flag == "--static-only" {
+                reject_inline_value(flag, inline_val)?
+                options.cdp_mode = .StaticOnly
+            } else if flag == "--crawl" {
+                reject_inline_value(flag, inline_val)?
+                crawl_flag = true
+            } else if flag == "--output" || flag == "--format" {
+                let v = require_flag_value(flag, inline_val, argv, mut i)?
+                options.output = parse_output_format_value(v)?
+            } else if flag == "--json-out" {
+                options.json_out = require_flag_value(flag, inline_val, argv, mut i)?
+            } else if flag == "--html-out" {
+                options.html_out = require_flag_value(flag, inline_val, argv, mut i)?
+            } else if flag == "--sarif-out" {
+                options.sarif_out = require_flag_value(flag, inline_val, argv, mut i)?
+            } else if flag == "--md-out" {
+                options.md_out = require_flag_value(flag, inline_val, argv, mut i)?
+            } else if flag == "--compare" {
+                options.compare_path = require_flag_value(flag, inline_val, argv, mut i)?
+            } else if flag == "--fail-under" {
+                let v = require_flag_value(flag, inline_val, argv, mut i)?
+                apply_fail_under_spec(v, mut options.fail_under)?
+            } else if flag == "--max-pages" {
+                let v = require_flag_value(flag, inline_val, argv, mut i)?
+                options.max_pages = parse_u64_flag(flag, v)?
+            } else if flag == "--max-depth" {
+                let v = require_flag_value(flag, inline_val, argv, mut i)?
+                options.max_depth = parse_u64_flag(flag, v)?
+            } else if flag == "--timeout-ms" || flag == "--timeout" {
+                let v = require_flag_value(flag, inline_val, argv, mut i)?
+                options.timeout_ms = parse_u64_flag(flag, v)?
+            } else if flag == "--quiet-ms" {
+                let v = require_flag_value(flag, inline_val, argv, mut i)?
+                options.quiet_ms = parse_u64_flag(flag, v)?
+            } else if flag == "--runs" {
+                let v = require_flag_value(flag, inline_val, argv, mut i)?
+                let n_runs = parse_u64_flag(flag, v)?
+                if n_runs < 1 || n_runs > 25 {
+                    fail ArgError {
+                        message: "invalid --runs value '${v}' (expected integer between 1 and 25)"
+                    }
+                }
+                options.runs = n_runs
+            } else if flag == "--port" {
+                let v = require_flag_value(flag, inline_val, argv, mut i)?
+                let p = parse_u64_flag(flag, v)?
+                if p < 1 || p > 65535 {
+                    fail ArgError {
+                        message: "invalid --port value '${v}' (expected 1..65535)"
+                    }
+                }
+                options.daemon_port = p.to_u16()
+            } else if flag == "--stop" {
+                reject_inline_value(flag, inline_val)?
+                stop_flag = true
+            } else if flag == "--no-daemon" {
+                reject_inline_value(flag, inline_val)?
+                options.no_daemon = true
+            } else if flag == "--chrome" {
+                options.chrome_path = require_flag_value(flag, inline_val, argv, mut i)?
+            } else if flag == "--url" {
+                url_override = require_flag_value(flag, inline_val, argv, mut i)?
+            } else if flag == "--no-color" {
+                reject_inline_value(flag, inline_val)?
+                options.no_color = true
+            } else if flag == "--native" {
+                reject_inline_value(flag, inline_val)?
+                options.cdp_mode = .StaticOnly
+            } else if flag == "--browser" {
+                reject_inline_value(flag, inline_val)?
+                options.cdp_mode = .Smart
+            } else if flag == "--trace" || flag == "--deep-trace" {
+                reject_inline_value(flag, inline_val)?
+                options.deep_trace = true
+                options.cdp_mode = .Smart
+            } else {
+                fail ArgError {
+                    message: "unknown flag: ${flag}"
+                }
+            }
+            i += 1
+            continue
+        }
+
+        if arg.starts_with("-") && arg.len() > 1 {
+            fail ArgError {
+                message: "unknown flag: ${arg}"
+            }
+        }
+
+        positionals.push(arg)
+        i += 1
+    }
+
+    if positionals.is_empty() {
+        options.command = .ShowHelp
+        return options
+    }
+
+    let cmd_word = positionals[0].clone()
+    options.command = if cmd_word == "help" {
+        .ShowHelp
+    } else if cmd_word == "version" {
+        .ShowVersion
+    } else if cmd_word == "mcp" {
+        if positionals.len() > 1 {
+            fail ArgError {
+                message: "unexpected argument '${positionals[1]}' for 'mcp' subcommand"
+            }
+        }
+        .McpServer
+    } else if cmd_word == "daemon" {
+        if positionals.len() > 1 {
+            fail ArgError {
+                message: "unexpected argument '${positionals[1]}' for 'daemon' subcommand"
+            }
+        }
+        .Daemon { port: options.daemon_port, stop: stop_flag }
+    } else if cmd_word == "audit" {
+        if positionals.len() < 2 {
+            fail ArgError {
+                message: "missing <url> for 'audit' subcommand"
+            }
+        }
+        if positionals.len() > 2 {
+            fail ArgError {
+                message: "unexpected argument '${positionals[2]}' for 'audit' subcommand"
+            }
+        }
+        let target_url = positionals[1].clone()
+        if crawl_flag {
+            .CrawlSite { url: target_url }
+        } else {
+            .AuditUrl { url: target_url }
+        }
+    } else if cmd_word == "crawl" {
+        if positionals.len() < 2 {
+            fail ArgError {
+                message: "missing <url> for 'crawl' subcommand"
+            }
+        }
+        if positionals.len() > 2 {
+            fail ArgError {
+                message: "unexpected argument '${positionals[2]}' for 'crawl' subcommand"
+            }
+        }
+        .CrawlSite { url: positionals[1].clone() }
+    } else if cmd_word == "analyze" {
+        if positionals.len() < 2 {
+            fail ArgError {
+                message: "missing <trace.json> path for 'analyze' subcommand"
+            }
+        }
+        if positionals.len() > 3 {
+            fail ArgError {
+                message: "unexpected argument '${positionals[3]}' for 'analyze' subcommand"
+            }
+        }
+        let trace_path = positionals[1].clone()
+        let eff_url = if !url_override.is_empty() {
+            url_override.clone()
+        } else if positionals.len() == 3 {
+            positionals[2].clone()
+        } else {
+            ""
+        }
+        .AnalyzeTrace {
+            path: trace_path
+            url: eff_url
+        }
+    } else if cmd_word == "audit-html" {
+        if positionals.len() < 2 {
+            fail ArgError {
+                message: "missing <page.html> path for 'audit-html' subcommand"
+            }
+        }
+        if positionals.len() > 3 {
+            fail ArgError {
+                message: "unexpected argument '${positionals[3]}' for 'audit-html' subcommand"
+            }
+        }
+        let html_path = positionals[1].clone()
+        let eff_url = if !url_override.is_empty() {
+            url_override.clone()
+        } else if positionals.len() == 3 {
+            positionals[2].clone()
+        } else {
+            ""
+        }
+        .AuditHtmlFile {
+            path: html_path
+            url: eff_url
+        }
+    } else if cmd_word == "compare" {
+        if positionals.len() < 3 {
+            fail ArgError {
+                message: "expected <baseline.json> <current.json> for 'compare' subcommand"
+            }
+        }
+        if positionals.len() > 3 {
+            fail ArgError {
+                message: "unexpected argument '${positionals[3]}' for 'compare' subcommand"
+            }
+        }
+        .CompareFiles {
+            baseline_path: positionals[1].clone()
+            current_path: positionals[2].clone()
+        }
+    } else {
+        if positionals.len() > 1 {
+            fail ArgError {
+                message: "unexpected positional argument '${positionals[1]}'"
+            }
+        }
+        if crawl_flag {
+            .CrawlSite { url: cmd_word }
+        } else {
+            .AuditUrl { url: cmd_word }
+        }
+    }
+
+    options
+}
+
+fn score_pct_u64(score: f64) -> u64 {
+    if score.is_nan() || score <= 0.0 {
+        return 0
+    }
+    if score >= 1.0 {
+        return 100
+    }
+    (score * 100.0).round().to_u64()
+}
+
+fn check_single_threshold(
+    report: pharos_core.AuditReport,
+    cat: pharos_core.CategoryId,
+    threshold: f64,
+    mut violations: Vec<str>,
+) {
+    if threshold < 0.0 {
+        return
+    }
+    let actual = pharos_core.category_score_value(report, cat)
+    if actual + 0.000001 < threshold {
+        let actual_pct = score_pct_u64(actual)
+        let req_pct = score_pct_u64(threshold)
+        let title = pharos_core.category_title(cat)
+        violations.push("${title} score ${actual_pct} is below threshold ${req_pct}")
+    }
+}
+
+/// Evaluates category scores against configured thresholds.
+/// Returns human-readable violation messages; empty means all thresholds passed.
+pub fn check_thresholds(report: pharos_core.AuditReport, t: Thresholds) -> Vec<str> {
+    let violations: Vec<str> = []
+    check_single_threshold(report, .Performance, t.perf, mut violations)
+    check_single_threshold(report, .Accessibility, t.a11y, mut violations)
+    check_single_threshold(report, .BestPractices, t.bp, mut violations)
+    check_single_threshold(report, .Seo, t.seo, mut violations)
+    violations
+}
+
+/// Returns the formatted CLI help and usage reference.
+pub fn usage_text() -> str {
+    let out = std.bytes.Bytes.with_capacity(1536)
+    out.push_str("Pharos v")
+    out.push_str(pharos_core.pharos_version())
+    out.push_str(" - Native Google Lighthouse v12/13 replacement in Blood\n\n")
+    out.push_str("USAGE:\n")
+    out.push_str("  pharos <url> [options]                      Audit a URL\n")
+    out.push_str("  pharos audit <url> [options]                Audit a URL\n")
+    out.push_str("  pharos crawl <url> [options]                Crawl and audit an entire site\n")
+    out.push_str("  pharos <url> --crawl [options]              Crawl and audit an entire site\n")
+    out.push_str("  pharos analyze <trace.json> [--url URL]     Analyze a Chrome DevTools trace offline\n")
+    out.push_str("  pharos audit-html <page.html> [--url URL]   Audit a local HTML file statically\n")
+    out.push_str("  pharos compare <base.json> <curr.json>      Compare two LHR JSON reports\n")
+    out.push_str("  pharos daemon [--port 9229] [--stop]        Run persistent warm-Chromium daemon (<1s audits)\n")
+    out.push_str("  pharos mcp                                  Run JSON-RPC 2.0 MCP server over stdio\n\n")
+    out.push_str("OPTIONS:\n")
+    out.push_str("  --desktop                                   Use desktop form factor (default: mobile)\n")
+    out.push_str("  --form-factor <mobile|desktop>              Explicit form factor\n")
+    out.push_str("  --throttling <simulated|devtools|provided>  Throttling mode (default: simulated)\n")
+    out.push_str("  --cdp <smart|all|static-only>               CDP crawl strategy (default: smart)\n")
+    out.push_str("  --browser                                   Use headless Chromium CDP (default)\n")
+    out.push_str("  --native, --static-only                     Zero-Chrome pure-Blood fast mode\n")
+    out.push_str("  --trace                                     Capture full Chrome Trace + CSS/JS coverage\n")
+    out.push_str("  --runs <1..25>                              Run N incognito audits and pick median (default: 1)\n")
+    out.push_str("  --port <1..65535>                           Warm daemon TCP port (default: 9229)\n")
+    out.push_str("  --no-daemon                                 Bypass running warm daemon and spawn fresh Chromium\n")
+    out.push_str("  --output <cli|json|lhr|html|sarif|md>       Stdout report format (default: cli)\n")
+    out.push_str("  --json-out <path>                           Write LHR JSON report to file\n")
+    out.push_str("  --html-out <path>                           Write self-contained HTML report to file\n")
+    out.push_str("  --sarif-out <path>                          Write SARIF 2.1.0 JSON report to file\n")
+    out.push_str("  --md-out <path>                             Write Markdown report to file\n")
+    out.push_str("  --compare <baseline.json>                   Diff report against a baseline LHR JSON\n")
+    out.push_str("  --fail-under <spec>                         Fail (exit 1) below thresholds, e.g.\n")
+    out.push_str("                                              perf=80,a11y=90,bp=90,seo=90 or all=90\n")
+    out.push_str("  --max-pages <n>                             Max pages to crawl (default: 50)\n")
+    out.push_str("  --max-depth <n>                             Max BFS crawl depth (default: 3)\n")
+    out.push_str("  --timeout-ms <ms>                           Network/audit timeout in ms (default: 30000)\n")
+    out.push_str("  --quiet-ms <ms>                             Post-load SPA quiet settle window (default: auto)\n")
+    out.push_str("  --chrome <path>                             Path to Chrome/Chromium executable\n")
+    out.push_str("  --no-color                                  Disable ANSI color output\n")
+    out.push_str("  -h, --help                                  Show this help text\n")
+    out.push_str("  -V, --version                               Show version information\n")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "pharos - native Lighthouse replacement\n"
+    }
+}

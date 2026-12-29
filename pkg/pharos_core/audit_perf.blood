@@ -1,0 +1,999 @@
+namespace pharos_core
+
+fn fmt_sec_or_ms(ms: f64) -> str {
+    if ms >= 1000.0 {
+        let s = std.text.fmt_f64_fixed(ms / 1000.0, 1)
+        "$s s"
+    } else {
+        let m = std.text.fmt_f64_fixed(ms, 0)
+        "$m ms"
+    }
+}
+
+fn fmt_ms_int(ms: f64) -> str {
+    let m = std.text.fmt_f64_fixed(ms, 0)
+    "$m ms"
+}
+
+fn fmt_kib(bytes: u64) -> str {
+    let kb = std.text.fmt_f64_fixed(bytes.to_f64() / 1024.0, 1)
+    "$kb KiB"
+}
+
+fn fmt_cls(cls: f64) -> str {
+    std.text.fmt_f64_fixed(cls, 3)
+}
+
+priv fn make_perf_audit(
+    id: str,
+    title: str,
+    description: str,
+    weight: u64,
+    display_mode: ScoreDisplayMode,
+    outcome: AuditOutcome,
+    numeric_value: f64,
+    numeric_unit: str,
+    display_value: str,
+    findings: Vec<AuditFinding>,
+) -> AuditResult {
+    AuditResult {
+        id: id.clone()
+        title: title.clone()
+        description: description.clone()
+        category: .Performance
+        weight: weight
+        display_mode: display_mode
+        outcome: outcome.clone()
+        numeric_value: numeric_value
+        numeric_unit: numeric_unit.clone()
+        display_value: display_value.clone()
+        findings: findings.clone()
+    }
+}
+
+priv fn effective_trace_metrics(snap: PageSnapshot, config: AuditConfig) -> TraceMetrics {
+    match config.throttling {
+        .Simulated => {
+            if !snap.requests.is_empty() || snap.trace.has_trace {
+                simulate_lantern(snap.requests, snap.trace, config.form_factor)
+            } else {
+                empty_trace()
+            }
+        }
+        .DevTools => {
+            if snap.trace.has_trace {
+                snap.trace.clone()
+            } else if !snap.requests.is_empty() {
+                simulate_lantern(snap.requests, snap.trace, config.form_factor)
+            } else {
+                empty_trace()
+            }
+        }
+        .Provided => {
+            if snap.trace.has_trace {
+                snap.trace.clone()
+            } else if !snap.requests.is_empty() {
+                simulate_lantern(snap.requests, snap.trace, config.form_factor)
+            } else {
+                empty_trace()
+            }
+        }
+    }
+}
+
+fn is_legacy_image_format(fmt: str, src: str) -> bool {
+    let f = std.text.ascii_lower_str(fmt)
+    if f == "jpeg" || f == "jpg" || f == "png" || f == "bmp" || f == "gif" {
+        return true
+    }
+    if f == "webp" || f == "avif" || f == "svg" || f == "svg+xml" {
+        return false
+    }
+    let s = std.text.ascii_lower_str(src)
+    s.ends_with(".jpg") || s.ends_with(".jpeg") || s.ends_with(".png") || s.ends_with(".bmp")
+}
+
+fn is_compressible_resource(r: NetworkRequest) -> bool {
+    let rt = std.text.ascii_lower_str(r.resource_type)
+    if rt == "document" || rt == "stylesheet" || rt == "script" || rt == "xhr" || rt == "fetch" {
+        return true
+    }
+    let mt = std.text.ascii_lower_str(r.mime_type)
+    mt.starts_with("text/") ||
+    mt.contains("javascript") ||
+    mt.contains("json") ||
+    mt.contains("xml") ||
+    mt.contains("svg")
+}
+
+fn has_compression_encoding(enc: str) -> bool {
+    let e = std.text.ascii_lower_str(enc.trim())
+    e == "gzip" || e == "br" || e == "deflate" || e == "zstd" || e == "x-gzip"
+}
+
+fn is_redirect_status(code: u64) -> bool {
+    code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+}
+
+fn is_cacheable_static_type(rtype: str) -> bool {
+    let rt = std.text.ascii_lower_str(rtype)
+    rt == "script" || rt == "stylesheet" || rt == "image" || rt == "font" || rt == "media"
+}
+
+// Run all 30 Lighthouse v12/13 Performance audits (6 core, 4 diagnostic metrics, 12 opportunities, 8 diagnostics).
+pub fn run_perf_audits(snap: PageSnapshot, config: AuditConfig) -> Vec<AuditResult> {
+    let results: Vec<AuditResult> = []
+    let m = effective_trace_metrics(snap, config)
+    let ff = config.form_factor
+    let params = lantern_params(ff)
+
+    // =========================================================================
+    // A1. Core Metrics (6) — Official v12/13 Weights: FCP=10, LCP=25, TBT=30, CLS=25, SI=10, TTFB=0
+    // =========================================================================
+
+    // 1. first-contentful-paint (weight 10)
+    let fcp_score = score_fcp(m.fcp_ms, ff)
+    results.push(make_perf_audit(
+        "first-contentful-paint",
+        "First Contentful Paint",
+        "First Contentful Paint marks the time at which the first text or image is painted.",
+        10,
+        .Numeric,
+        .Scored { score: fcp_score },
+        m.fcp_ms,
+        "millisecond",
+        fmt_sec_or_ms(m.fcp_ms),
+        [],
+    ))
+
+    // 2. largest-contentful-paint (weight 25)
+    let lcp_score = score_lcp(m.lcp_ms, ff)
+    let lcp_findings: Vec<AuditFinding> = []
+    if !m.lcp_selector.is_empty() || !m.lcp_url.is_empty() {
+        lcp_findings.push(AuditFinding {
+            label: if !m.lcp_selector.is_empty() { m.lcp_selector.clone() } else { "LCP Element" }
+            detail: m.lcp_url.clone()
+            value: fmt_sec_or_ms(m.lcp_ms)
+        })
+    }
+    results.push(make_perf_audit(
+        "largest-contentful-paint",
+        "Largest Contentful Paint",
+        "Largest Contentful Paint marks the time at which the largest text or image is painted.",
+        25,
+        .Numeric,
+        .Scored { score: lcp_score },
+        m.lcp_ms,
+        "millisecond",
+        fmt_sec_or_ms(m.lcp_ms),
+        lcp_findings,
+    ))
+
+    // 3. total-blocking-time (weight 30)
+    let tbt_score = score_tbt(m.tbt_ms, ff)
+    let tbt_findings: Vec<AuditFinding> = []
+    for i in 0..m.long_tasks.len() {
+        let lt = m.long_tasks[i]
+        if lt.duration_ms > 50.0 {
+            tbt_findings.push(AuditFinding {
+                label: if !lt.script_url.is_empty() { lt.script_url.clone() } else { "Main-thread task" }
+                detail: "Started at ${fmt_ms_int(lt.start_ms)}"
+                value: "${fmt_ms_int(lt.duration_ms)} (${fmt_ms_int(lt.duration_ms - 50.0)} blocking)"
+            })
+        }
+    }
+    results.push(make_perf_audit(
+        "total-blocking-time",
+        "Total Blocking Time",
+        "Sum of all time periods between FCP and Time to Interactive when task length exceeded 50ms.",
+        30,
+        .Numeric,
+        .Scored { score: tbt_score },
+        m.tbt_ms,
+        "millisecond",
+        fmt_ms_int(m.tbt_ms),
+        tbt_findings,
+    ))
+
+    // 4. cumulative-layout-shift (weight 25)
+    let cls_score = score_cls(m.cls, ff)
+    results.push(make_perf_audit(
+        "cumulative-layout-shift",
+        "Cumulative Layout Shift",
+        "Cumulative Layout Shift measures the movement of visible elements within the viewport.",
+        25,
+        .Numeric,
+        .Scored { score: cls_score },
+        m.cls,
+        "unitless",
+        fmt_cls(m.cls),
+        [],
+    ))
+
+    // 5. speed-index (weight 10)
+    let si_score = score_speed_index(m.speed_index_ms, ff)
+    results.push(make_perf_audit(
+        "speed-index",
+        "Speed Index",
+        "Speed Index shows how quickly the contents of a page are visibly populated.",
+        10,
+        .Numeric,
+        .Scored { score: si_score },
+        m.speed_index_ms,
+        "millisecond",
+        fmt_sec_or_ms(m.speed_index_ms),
+        [],
+    ))
+
+    // 6. server-response-time (TTFB, weight 0)
+    let ttfb_ms = if m.ttfb_ms > 0.0 {
+        m.ttfb_ms
+    } else if !snap.requests.is_empty() {
+        std.f64.max(0.0, snap.requests[0].response_start_ms - snap.requests[0].start_ms)
+    } else {
+        0.0
+    }
+    let ttfb_score = score_ttfb(ttfb_ms, ff)
+    let ttfb_findings: Vec<AuditFinding> = []
+    if !snap.final_url.is_empty() {
+        ttfb_findings.push(AuditFinding {
+            label: snap.final_url.clone()
+            detail: "Initial server response time (TTFB)"
+            value: fmt_ms_int(ttfb_ms)
+        })
+    }
+    results.push(make_perf_audit(
+        "server-response-time",
+        "Initial server response time was short",
+        "Keep the server response time for the main document short because all other requests depend on it.",
+        0,
+        .Numeric,
+        .Scored { score: ttfb_score },
+        ttfb_ms,
+        "millisecond",
+        "Root document took ${fmt_ms_int(ttfb_ms)}",
+        ttfb_findings,
+    ))
+
+    // =========================================================================
+    // A2. Diagnostic Metrics (4)
+    // =========================================================================
+
+    // 7. interactive (TTI)
+    let tti_score = score_tti(m.tti_ms, ff)
+    results.push(make_perf_audit(
+        "interactive",
+        "Time to Interactive",
+        "Time to interactive is the amount of time it takes for the page to become fully interactive.",
+        0,
+        .Numeric,
+        .Scored { score: tti_score },
+        m.tti_ms,
+        "millisecond",
+        fmt_sec_or_ms(m.tti_ms),
+        [],
+    ))
+
+    // 8. max-potential-fid
+    let fid_score = score_fid(m.max_potential_fid_ms, ff)
+    results.push(make_perf_audit(
+        "max-potential-fid",
+        "Max Potential First Input Delay",
+        "The maximum potential First Input Delay that your users could experience is the duration of the longest task.",
+        0,
+        .Numeric,
+        .Scored { score: fid_score },
+        m.max_potential_fid_ms,
+        "millisecond",
+        fmt_ms_int(m.max_potential_fid_ms),
+        [],
+    ))
+
+    // 9. first-meaningful-paint
+    let fmp_val = if m.fmp_ms > 0.0 { m.fmp_ms } else { m.fcp_ms }
+    let fmp_score = score_fmp(fmp_val, ff)
+    results.push(make_perf_audit(
+        "first-meaningful-paint",
+        "First Meaningful Paint",
+        "First Meaningful Paint measures when the primary content of a page is visible.",
+        0,
+        .Numeric,
+        .Scored { score: fmp_score },
+        fmp_val,
+        "millisecond",
+        fmt_sec_or_ms(fmp_val),
+        [],
+    ))
+
+    // 10. mainthread-work-breakdown
+    let mt_total_ms: f64 = 0.0
+    let mt_findings: Vec<AuditFinding> = []
+    for i in 0..m.main_thread_slices.len() {
+        let sl = m.main_thread_slices[i]
+        mt_total_ms = mt_total_ms + sl.duration_ms
+        mt_findings.push(AuditFinding {
+            label: sl.category.clone()
+            detail: "Main-thread category"
+            value: fmt_ms_int(sl.duration_ms)
+        })
+    }
+    let mt_score = log_normal_score(mt_total_ms, 2000.0, 4000.0)
+    results.push(make_perf_audit(
+        "mainthread-work-breakdown",
+        "Minimize main-thread work",
+        "Consider reducing the time spent parsing, compiling and executing JS.",
+        0,
+        .Numeric,
+        .Scored { score: mt_score },
+        mt_total_ms,
+        "millisecond",
+        fmt_sec_or_ms(mt_total_ms),
+        mt_findings,
+    ))
+
+    // =========================================================================
+    // A3. Opportunities (12)
+    // =========================================================================
+
+    // 11. render-blocking-resources
+    let rb_wasted_ms: f64 = 0.0
+    let rb_findings: Vec<AuditFinding> = []
+    for i in 0..snap.requests.len() {
+        let r = snap.requests[i]
+        if r.is_render_blocking {
+            let obs_dur = std.f64.max(0.0, r.end_ms - r.start_ms)
+            let dl_ms = (r.transfer_bytes.to_f64() * 8.0 * 1000.0) / params.throughput_bps
+            let est_ms = std.f64.max(obs_dur, params.rtt_ms + dl_ms)
+            rb_wasted_ms = rb_wasted_ms + est_ms
+            rb_findings.push(AuditFinding {
+                label: r.url.clone()
+                detail: "${r.resource_type} (${fmt_kib(r.transfer_bytes)})"
+                value: "Est. savings ${fmt_ms_int(est_ms)}"
+            })
+        }
+    }
+    let rb_score = if rb_findings.is_empty() { 1.0 } else { log_normal_score(rb_wasted_ms, 100.0, 500.0) }
+    results.push(make_perf_audit(
+        "render-blocking-resources",
+        "Eliminate render-blocking resources",
+        "Resources are blocking the first paint of your page. Consider delivering critical JS/CSS inline and deferring non-critical assets.",
+        0,
+        .Numeric,
+        .Scored { score: rb_score },
+        rb_wasted_ms,
+        "millisecond",
+        if rb_findings.is_empty() { "No render-blocking resources" } else { "Potential savings of ${fmt_ms_int(rb_wasted_ms)}" },
+        rb_findings,
+    ))
+
+    // 12. unused-css-rules
+    let unused_css_bytes: u64 = 0
+    let unused_css_findings: Vec<AuditFinding> = []
+    for i in 0..snap.coverage.entries.len() {
+        let e = snap.coverage.entries[i]
+        let k = std.text.ascii_lower_str(e.kind)
+        if k == "css" && e.unused_bytes >= 2048 {
+            unused_css_bytes += e.unused_bytes
+            unused_css_findings.push(AuditFinding {
+                label: e.url.clone()
+                detail: "Total ${fmt_kib(e.total_bytes)}"
+                value: "Unused ${fmt_kib(e.unused_bytes)}"
+            })
+        }
+    }
+    if unused_css_bytes == 0 && snap.coverage.css_unused_bytes >= 2048 {
+        unused_css_bytes = snap.coverage.css_unused_bytes
+        unused_css_findings.push(AuditFinding {
+            label: "Stylesheets"
+            detail: "Total ${fmt_kib(snap.coverage.css_total_bytes)}"
+            value: "Unused ${fmt_kib(unused_css_bytes)}"
+        })
+    }
+    let unused_css_score = if unused_css_bytes < 2048 { 1.0 } else { log_normal_score(unused_css_bytes.to_f64(), 20000.0, 100000.0) }
+    results.push(make_perf_audit(
+        "unused-css-rules",
+        "Reduce unused CSS",
+        "Reduce unused rules from stylesheets and defer CSS not used for above-the-fold content.",
+        0,
+        .Numeric,
+        .Scored { score: unused_css_score },
+        unused_css_bytes.to_f64(),
+        "byte",
+        if unused_css_bytes < 2048 { "No significant unused CSS" } else { "Potential savings of ${fmt_kib(unused_css_bytes)}" },
+        unused_css_findings,
+    ))
+
+    // 13. unused-javascript
+    let unused_js_bytes: u64 = 0
+    let unused_js_findings: Vec<AuditFinding> = []
+    for i in 0..snap.coverage.entries.len() {
+        let e = snap.coverage.entries[i]
+        let k = std.text.ascii_lower_str(e.kind)
+        if (k == "js" || k == "javascript" || k == "script") && e.unused_bytes >= 20480 {
+            unused_js_bytes += e.unused_bytes
+            unused_js_findings.push(AuditFinding {
+                label: e.url.clone()
+                detail: "Total ${fmt_kib(e.total_bytes)}"
+                value: "Unused ${fmt_kib(e.unused_bytes)}"
+            })
+        }
+    }
+    if unused_js_bytes == 0 && snap.coverage.js_unused_bytes >= 20480 {
+        unused_js_bytes = snap.coverage.js_unused_bytes
+        unused_js_findings.push(AuditFinding {
+            label: "Scripts"
+            detail: "Total ${fmt_kib(snap.coverage.js_total_bytes)}"
+            value: "Unused ${fmt_kib(unused_js_bytes)}"
+        })
+    }
+    let unused_js_score = if unused_js_bytes < 20480 { 1.0 } else { log_normal_score(unused_js_bytes.to_f64(), 40000.0, 200000.0) }
+    results.push(make_perf_audit(
+        "unused-javascript",
+        "Reduce unused JavaScript",
+        "Reduce unused JavaScript and defer loading scripts until they are required.",
+        0,
+        .Numeric,
+        .Scored { score: unused_js_score },
+        unused_js_bytes.to_f64(),
+        "byte",
+        if unused_js_bytes < 20480 { "No significant unused JavaScript" } else { "Potential savings of ${fmt_kib(unused_js_bytes)}" },
+        unused_js_findings,
+    ))
+
+    // 14. modern-image-formats
+    let modern_img_savings: u64 = 0
+    let modern_img_findings: Vec<AuditFinding> = []
+    for i in 0..snap.dom.images.len() {
+        let img = snap.dom.images[i]
+        if img.transfer_bytes >= 8192 && is_legacy_image_format(img.format, img.src) {
+            let saved = (img.transfer_bytes * 35) / 100
+            modern_img_savings += saved
+            modern_img_findings.push(AuditFinding {
+                label: img.src.clone()
+                detail: "Format ${img.format}, size ${fmt_kib(img.transfer_bytes)}"
+                value: "Est. savings ${fmt_kib(saved)}"
+            })
+        }
+    }
+    let modern_img_score = if modern_img_savings == 0 { 1.0 } else { log_normal_score(modern_img_savings.to_f64(), 20000.0, 150000.0) }
+    results.push(make_perf_audit(
+        "modern-image-formats",
+        "Serve images in next-gen formats",
+        "Image formats like WebP and AVIF often provide better compression than PNG or JPEG.",
+        0,
+        .Numeric,
+        .Scored { score: modern_img_score },
+        modern_img_savings.to_f64(),
+        "byte",
+        if modern_img_savings == 0 { "All images use modern formats or are small" } else { "Potential savings of ${fmt_kib(modern_img_savings)}" },
+        modern_img_findings,
+    ))
+
+    // 15. uses-optimized-images
+    let opt_img_savings: u64 = 0
+    let opt_img_findings: Vec<AuditFinding> = []
+    for i in 0..snap.dom.images.len() {
+        let img = snap.dom.images[i]
+        let fmt = std.text.ascii_lower_str(img.format)
+        if img.transfer_bytes >= 16384 && (fmt == "jpeg" || fmt == "jpg" || fmt == "png" || fmt == "bmp") {
+            let pixels = img.natural_width * img.natural_height
+            let threshold_bpp = if fmt == "png" { 1.0 } else { 0.5 }
+            let bloated = if pixels > 0 {
+                (img.transfer_bytes.to_f64() / pixels.to_f64()) > threshold_bpp
+            } else {
+                img.transfer_bytes > 100000
+            }
+            if bloated {
+                let target_bytes = if pixels > 0 {
+                    (pixels.to_f64() * threshold_bpp * 0.75).to_u64()
+                } else {
+                    (img.transfer_bytes * 65) / 100
+                }
+                let saved = if img.transfer_bytes > target_bytes { img.transfer_bytes - target_bytes } else { 0 }
+                if saved >= 4096 {
+                    opt_img_savings += saved
+                    opt_img_findings.push(AuditFinding {
+                        label: img.src.clone()
+                        detail: "Current size ${fmt_kib(img.transfer_bytes)}"
+                        value: "Est. savings ${fmt_kib(saved)}"
+                    })
+                }
+            }
+        }
+    }
+    let opt_img_score = if opt_img_savings == 0 { 1.0 } else { log_normal_score(opt_img_savings.to_f64(), 20000.0, 150000.0) }
+    results.push(make_perf_audit(
+        "uses-optimized-images",
+        "Efficiently encode images",
+        "Optimized images load faster and consume less cellular data.",
+        0,
+        .Numeric,
+        .Scored { score: opt_img_score },
+        opt_img_savings.to_f64(),
+        "byte",
+        if opt_img_savings == 0 { "Images are efficiently encoded" } else { "Potential savings of ${fmt_kib(opt_img_savings)}" },
+        opt_img_findings,
+    ))
+
+    // 16. uses-responsive-images
+    let resp_img_savings: u64 = 0
+    let resp_img_findings: Vec<AuditFinding> = []
+    for i in 0..snap.dom.images.len() {
+        let img = snap.dom.images[i]
+        let nat_area = img.natural_width * img.natural_height
+        let disp_area = img.displayed_width * img.displayed_height
+        if nat_area > 0 && disp_area > 0 && nat_area > disp_area && img.transfer_bytes > 0 {
+            let waste_ratio = 1.0 - (disp_area.to_f64() / nat_area.to_f64())
+            let wasted = (img.transfer_bytes.to_f64() * waste_ratio).to_u64()
+            if waste_ratio > 0.25 && wasted >= 4096 {
+                resp_img_savings += wasted
+                resp_img_findings.push(AuditFinding {
+                    label: img.src.clone()
+                    detail: "Natural ${img.natural_width}x${img.natural_height}, displayed ${img.displayed_width}x${img.displayed_height}"
+                    value: "Est. savings ${fmt_kib(wasted)}"
+                })
+            }
+        }
+    }
+    let resp_img_score = if resp_img_savings == 0 { 1.0 } else { log_normal_score(resp_img_savings.to_f64(), 20000.0, 150000.0) }
+    results.push(make_perf_audit(
+        "uses-responsive-images",
+        "Properly size images",
+        "Serve images that are appropriately-sized to save cellular data and improve load time.",
+        0,
+        .Numeric,
+        .Scored { score: resp_img_score },
+        resp_img_savings.to_f64(),
+        "byte",
+        if resp_img_savings == 0 { "All images are properly sized" } else { "Potential savings of ${fmt_kib(resp_img_savings)}" },
+        resp_img_findings,
+    ))
+
+    // 17. offscreen-images
+    let offscreen_bytes: u64 = 0
+    let offscreen_findings: Vec<AuditFinding> = []
+    for i in 0..snap.dom.images.len() {
+        let img = snap.dom.images[i]
+        let loading_low = std.text.ascii_lower_str(img.loading)
+        if img.is_offscreen && loading_low != "lazy" {
+            let bytes = if img.transfer_bytes > 0 { img.transfer_bytes } else { 4096 }
+            offscreen_bytes += bytes
+            offscreen_findings.push(AuditFinding {
+                label: img.src.clone()
+                detail: "Offscreen image without loading=\"lazy\""
+                value: fmt_kib(bytes)
+            })
+        }
+    }
+    let offscreen_score = if offscreen_findings.is_empty() { 1.0 } else { log_normal_score(offscreen_bytes.to_f64(), 20000.0, 150000.0) }
+    results.push(make_perf_audit(
+        "offscreen-images",
+        "Defer offscreen images",
+        "Consider lazy-loading offscreen and hidden images after all critical resources have finished loading.",
+        0,
+        .Numeric,
+        .Scored { score: offscreen_score },
+        offscreen_bytes.to_f64(),
+        "byte",
+        if offscreen_findings.is_empty() { "No unlazy offscreen images" } else { "Potential savings of ${fmt_kib(offscreen_bytes)}" },
+        offscreen_findings,
+    ))
+
+    // 18. uses-text-compression
+    let comp_wasted_bytes: u64 = 0
+    let comp_findings: Vec<AuditFinding> = []
+    for i in 0..snap.requests.len() {
+        let r = snap.requests[i]
+        let size = if r.decoded_bytes > 0 { r.decoded_bytes } else { r.transfer_bytes }
+        if size >= 1400 && is_compressible_resource(r) && !has_compression_encoding(r.content_encoding) {
+            let saved = (size * 65) / 100
+            comp_wasted_bytes += saved
+            comp_findings.push(AuditFinding {
+                label: r.url.clone()
+                detail: "Uncompressed ${r.resource_type} (${fmt_kib(size)})"
+                value: "Est. savings ${fmt_kib(saved)}"
+            })
+        }
+    }
+    let comp_score = if comp_wasted_bytes == 0 { 1.0 } else { log_normal_score(comp_wasted_bytes.to_f64(), 10000.0, 80000.0) }
+    results.push(make_perf_audit(
+        "uses-text-compression",
+        "Enable text compression",
+        "Text-based resources should be served with compression (gzip, deflate or brotli) to minimize total network bytes.",
+        0,
+        .Numeric,
+        .Scored { score: comp_score },
+        comp_wasted_bytes.to_f64(),
+        "byte",
+        if comp_wasted_bytes == 0 { "Text compression enabled" } else { "Potential savings of ${fmt_kib(comp_wasted_bytes)}" },
+        comp_findings,
+    ))
+
+    // 19. unminified-css
+    let unmin_css = snap.dom.unminified_inline_css_bytes
+    let unmin_css_findings: Vec<AuditFinding> = []
+    if unmin_css >= 2048 {
+        unmin_css_findings.push(AuditFinding {
+            label: "Inline CSS"
+            detail: "Unminified CSS bytes detected"
+            value: fmt_kib(unmin_css)
+        })
+    }
+    let unmin_css_score = if unmin_css < 2048 { 1.0 } else { log_normal_score(unmin_css.to_f64(), 8000.0, 50000.0) }
+    results.push(make_perf_audit(
+        "unminified-css",
+        "Minify CSS",
+        "Minifying CSS files can reduce network payload sizes.",
+        0,
+        .Numeric,
+        .Scored { score: unmin_css_score },
+        unmin_css.to_f64(),
+        "byte",
+        if unmin_css < 2048 { "CSS is minified" } else { "Potential savings of ${fmt_kib(unmin_css)}" },
+        unmin_css_findings,
+    ))
+
+    // 20. unminified-javascript
+    let unmin_js = snap.dom.unminified_inline_js_bytes
+    let unmin_js_findings: Vec<AuditFinding> = []
+    if unmin_js >= 2048 {
+        unmin_js_findings.push(AuditFinding {
+            label: "Inline JavaScript"
+            detail: "Unminified JavaScript bytes detected"
+            value: fmt_kib(unmin_js)
+        })
+    }
+    let unmin_js_score = if unmin_js < 2048 { 1.0 } else { log_normal_score(unmin_js.to_f64(), 10000.0, 80000.0) }
+    results.push(make_perf_audit(
+        "unminified-javascript",
+        "Minify JavaScript",
+        "Minifying JavaScript files can reduce payload sizes and script parse time.",
+        0,
+        .Numeric,
+        .Scored { score: unmin_js_score },
+        unmin_js.to_f64(),
+        "byte",
+        if unmin_js < 2048 { "JavaScript is minified" } else { "Potential savings of ${fmt_kib(unmin_js)}" },
+        unmin_js_findings,
+    ))
+
+    // 21. redirects
+    let redir_wasted_ms: f64 = 0.0
+    let redir_findings: Vec<AuditFinding> = []
+    let redir_req_count: u64 = 0
+    for i in 0..snap.requests.len() {
+        let r = snap.requests[i]
+        if is_redirect_status(r.status_code) {
+            redir_req_count += 1
+            let dur = std.f64.max(params.rtt_ms, r.end_ms - r.start_ms)
+            redir_wasted_ms = redir_wasted_ms + dur
+            redir_findings.push(AuditFinding {
+                label: r.url.clone()
+                detail: "HTTP ${r.status_code} redirect"
+                value: fmt_ms_int(dur)
+            })
+        }
+    }
+    let total_redirs = if snap.redirect_count > redir_req_count { snap.redirect_count } else { redir_req_count }
+    if total_redirs > redir_req_count {
+        let extra = total_redirs - redir_req_count
+        let extra_ms = extra.to_f64() * (2.0 * params.rtt_ms)
+        redir_wasted_ms = redir_wasted_ms + extra_ms
+        redir_findings.push(AuditFinding {
+            label: snap.url.clone()
+            detail: "${extra} navigation redirect(s) to ${snap.final_url}"
+            value: fmt_ms_int(extra_ms)
+        })
+    }
+    let redir_score = if total_redirs == 0 { 1.0 } else { log_normal_score(redir_wasted_ms, 150.0, 600.0) }
+    results.push(make_perf_audit(
+        "redirects",
+        "Avoid multiple page redirects",
+        "Redirects introduce additional delays before the page can be loaded.",
+        0,
+        .Numeric,
+        .Scored { score: redir_score },
+        redir_wasted_ms,
+        "millisecond",
+        if total_redirs == 0 { "No redirects" } else { "Potential savings of ${fmt_ms_int(redir_wasted_ms)}" },
+        redir_findings,
+    ))
+
+    // 22. uses-rel-preconnect
+    let preconnected: Set<str> = Set.new()
+    for i in 0..snap.dom.preconnect_origins.len() {
+        let o = std.text.ascii_lower_str(snap.dom.preconnect_origins[i])
+        if !o.is_empty() {
+            let _ = preconnected.insert(o)
+        }
+    }
+    let page_origin_1 = std.text.ascii_lower_str(url_origin(snap.url))
+    let page_origin_2 = std.text.ascii_lower_str(url_origin(snap.final_url))
+    if !page_origin_1.is_empty() {
+        let _ = preconnected.insert(page_origin_1)
+    }
+    if !page_origin_2.is_empty() {
+        let _ = preconnected.insert(page_origin_2)
+    }
+
+    let missing_preconnect_findings: Vec<AuditFinding> = []
+    let seen_missing: Set<str> = Set.new()
+    for i in 0..snap.requests.len() {
+        let r = snap.requests[i]
+        if r.is_third_party {
+            let orig = std.text.ascii_lower_str(url_origin(r.url))
+            if !orig.is_empty() && !preconnected.contains(orig) && !seen_missing.contains(orig) {
+                let _ = seen_missing.insert(orig.clone())
+                let est_save = 2.0 * params.rtt_ms
+                missing_preconnect_findings.push(AuditFinding {
+                    label: orig
+                    detail: "Third-party origin without rel=preconnect"
+                    value: "Est. savings ${fmt_ms_int(est_save)}"
+                })
+            }
+        }
+    }
+    let capped_missing = if missing_preconnect_findings.len() > 3 { 3 } else { missing_preconnect_findings.len() }
+    let preconnect_wasted_ms = capped_missing.to_f64() * (2.0 * params.rtt_ms)
+    let preconnect_score = if missing_preconnect_findings.is_empty() { 1.0 } else { log_normal_score(preconnect_wasted_ms, 150.0, 500.0) }
+    results.push(make_perf_audit(
+        "uses-rel-preconnect",
+        "Preconnect to required origins",
+        "Consider adding preconnect or dns-prefetch resource hints to establish early connections to important third-party origins.",
+        0,
+        .Numeric,
+        .Scored { score: preconnect_score },
+        preconnect_wasted_ms,
+        "millisecond",
+        if missing_preconnect_findings.is_empty() { "Required origins are preconnected" } else { "Potential savings of ${fmt_ms_int(preconnect_wasted_ms)}" },
+        missing_preconnect_findings,
+    ))
+
+    // =========================================================================
+    // A4. Diagnostics (8)
+    // =========================================================================
+
+    // 23. dom-size
+    let dom_nodes = snap.dom.total_nodes
+    let dom_score = if dom_nodes == 0 { 1.0 } else { log_normal_score(dom_nodes.to_f64(), 818.0, 1400.0) }
+    let dom_findings: Vec<AuditFinding> = [
+        AuditFinding { label: "Total DOM Elements", detail: "Recommended < 800", value: "${dom_nodes}" }
+        AuditFinding { label: "Maximum DOM Depth", detail: "Recommended < 32", value: "${snap.dom.max_depth}" }
+        AuditFinding { label: "Maximum Child Elements", detail: "Recommended < 60", value: "${snap.dom.max_children}" }
+    ]
+    results.push(make_perf_audit(
+        "dom-size",
+        "Avoid an excessive DOM size",
+        "A large DOM will increase memory usage, cause longer style calculations, and produce costly layout reflows.",
+        0,
+        .Numeric,
+        .Scored { score: dom_score },
+        dom_nodes.to_f64(),
+        "element",
+        "${dom_nodes} elements",
+        dom_findings,
+    ))
+
+    // 24. bootup-time
+    let bootup_score = log_normal_score(m.total_bootup_ms, 500.0, 2000.0)
+    let bootup_findings: Vec<AuditFinding> = []
+    if m.total_bootup_ms > 0.0 {
+        bootup_findings.push(AuditFinding {
+            label: "JavaScript execution time"
+            detail: "Total script compilation and evaluation"
+            value: fmt_sec_or_ms(m.total_bootup_ms)
+        })
+    }
+    results.push(make_perf_audit(
+        "bootup-time",
+        "Reduce JavaScript execution time",
+        "Consider reducing the time spent parsing, compiling, and executing JS.",
+        0,
+        .Numeric,
+        .Scored { score: bootup_score },
+        m.total_bootup_ms,
+        "millisecond",
+        fmt_sec_or_ms(m.total_bootup_ms),
+        bootup_findings,
+    ))
+
+    // 25. total-byte-weight
+    let total_bytes: u64 = 0
+    let byte_findings: Vec<AuditFinding> = []
+    for i in 0..snap.requests.len() {
+        let r = snap.requests[i]
+        total_bytes += r.transfer_bytes
+        if r.transfer_bytes >= 50000 {
+            byte_findings.push(AuditFinding {
+                label: r.url.clone()
+                detail: r.resource_type.clone()
+                value: fmt_kib(r.transfer_bytes)
+            })
+        }
+    }
+    if total_bytes == 0 && !snap.html.is_empty() {
+        total_bytes = snap.html.len()
+    }
+    let byte_score = log_normal_score(total_bytes.to_f64(), 2500000.0, 4000000.0)
+    results.push(make_perf_audit(
+        "total-byte-weight",
+        "Avoid enormous network payloads",
+        "Large network payloads cost users real money and are highly correlated with long load times.",
+        0,
+        .Numeric,
+        .Scored { score: byte_score },
+        total_bytes.to_f64(),
+        "byte",
+        "Total size was ${fmt_kib(total_bytes)}",
+        byte_findings,
+    ))
+
+    // 26. uses-long-cache-ttl
+    let cache_wasted_bytes: u64 = 0
+    let cache_findings: Vec<AuditFinding> = []
+    for i in 0..snap.requests.len() {
+        let r = snap.requests[i]
+        if r.transfer_bytes > 0 && is_cacheable_static_type(r.resource_type) && r.cache_max_age_sec < 2592000 {
+            let factor = if r.cache_max_age_sec <= 0 {
+                1.0
+            } else if r.cache_max_age_sec < 3600 {
+                0.75
+            } else if r.cache_max_age_sec < 86400 {
+                0.5
+            } else {
+                0.25
+            }
+            let wasted = (r.transfer_bytes.to_f64() * factor).to_u64()
+            cache_wasted_bytes += wasted
+            cache_findings.push(AuditFinding {
+                label: r.url.clone()
+                detail: "Cache TTL: ${r.cache_max_age_sec}s"
+                value: fmt_kib(r.transfer_bytes)
+            })
+        }
+    }
+    let cache_score = if cache_findings.is_empty() { 1.0 } else { log_normal_score(cache_wasted_bytes.to_f64(), 50000.0, 250000.0) }
+    results.push(make_perf_audit(
+        "uses-long-cache-ttl",
+        "Serve static assets with an efficient cache policy",
+        "A long cache lifetime can speed up repeat visits to your page.",
+        0,
+        .Numeric,
+        .Scored { score: cache_score },
+        cache_wasted_bytes.to_f64(),
+        "byte",
+        if cache_findings.is_empty() { "Static assets have long cache lifetimes" } else { "${cache_findings.len()} resources found" },
+        cache_findings,
+    ))
+
+    // 27. third-party-summary
+    let tp_bytes_by_origin: Map<str, u64> = Map.new()
+    let tp_count_by_origin: Map<str, u64> = Map.new()
+    let tp_origins: Vec<str> = []
+    let tp_total_bytes: u64 = 0
+    let tp_total_reqs: u64 = 0
+    for i in 0..snap.requests.len() {
+        let r = snap.requests[i]
+        if r.is_third_party {
+            tp_total_reqs += 1
+            tp_total_bytes += r.transfer_bytes
+            let orig = url_origin(r.url)
+            let key = if orig.is_empty() { "unknown-third-party" } else { orig }
+            match tp_bytes_by_origin.lookup(key) {
+                .None => {
+                    tp_origins.push(key.clone())
+                    tp_bytes_by_origin.insert(key.clone(), r.transfer_bytes)
+                    tp_count_by_origin.insert(key, 1)
+                }
+                .Some(prev_b) => {
+                    let prev_c = tp_count_by_origin.lookup(key) ?? 0
+                    tp_bytes_by_origin.insert(key.clone(), prev_b + r.transfer_bytes)
+                    tp_count_by_origin.insert(key, prev_c + 1)
+                }
+            }
+        }
+    }
+    let tp_findings: Vec<AuditFinding> = []
+    for i in 0..tp_origins.len() {
+        let orig = tp_origins[i]
+        let b = tp_bytes_by_origin.lookup(orig) ?? 0
+        let c = tp_count_by_origin.lookup(orig) ?? 0
+        tp_findings.push(AuditFinding {
+            label: orig.clone()
+            detail: "${c} request(s)"
+            value: fmt_kib(b)
+        })
+    }
+    results.push(make_perf_audit(
+        "third-party-summary",
+        "Minimize third-party usage",
+        "Third-party code can significantly impact load performance. Limit the number of redundant third-party providers.",
+        0,
+        .Informative,
+        .Informative,
+        tp_total_bytes.to_f64(),
+        "byte",
+        if tp_total_reqs == 0 { "No third-party requests" } else { "${tp_total_reqs} third-party requests (${fmt_kib(tp_total_bytes)})" },
+        tp_findings,
+    ))
+
+    // 28. largest-contentful-paint-element
+    let lcp_elem_findings: Vec<AuditFinding> = []
+    if !m.lcp_selector.is_empty() || !m.lcp_url.is_empty() {
+        lcp_elem_findings.push(AuditFinding {
+            label: if !m.lcp_selector.is_empty() { m.lcp_selector.clone() } else { "LCP Element" }
+            detail: m.lcp_url.clone()
+            value: fmt_sec_or_ms(m.lcp_ms)
+        })
+    }
+    let lcp_elem_display = if !m.lcp_selector.is_empty() {
+        m.lcp_selector.clone()
+    } else if !m.lcp_url.is_empty() {
+        m.lcp_url.clone()
+    } else {
+        "No LCP element recorded"
+    }
+    results.push(make_perf_audit(
+        "largest-contentful-paint-element",
+        "Largest Contentful Paint element",
+        "This is the largest contentful element painted within the viewport.",
+        0,
+        .Informative,
+        .Informative,
+        m.lcp_ms,
+        "millisecond",
+        lcp_elem_display,
+        lcp_elem_findings,
+    ))
+
+    // 29. layout-shifts
+    let shift_findings: Vec<AuditFinding> = []
+    for i in 0..m.layout_shifts.len() {
+        let ls = m.layout_shifts[i]
+        if !ls.had_recent_input && ls.value > 0.0 {
+            shift_findings.push(AuditFinding {
+                label: if !ls.selector.is_empty() { ls.selector.clone() } else { "Layout shift" }
+                detail: "At ${fmt_ms_int(ls.start_ms)}"
+                value: fmt_cls(ls.value)
+            })
+        }
+    }
+    results.push(make_perf_audit(
+        "layout-shifts",
+        "Avoid large layout shifts",
+        "These are the largest layout shifts observed on the page.",
+        0,
+        .Informative,
+        .Informative,
+        shift_findings.len().to_f64(),
+        "unitless",
+        "${shift_findings.len()} layout shifts found",
+        shift_findings,
+    ))
+
+    // 30. font-display
+    let missing_font_display = snap.dom.font_face_without_display
+    let font_score = if missing_font_display == 0 { 1.0 } else { 0.0 }
+    let font_findings: Vec<AuditFinding> = []
+    if missing_font_display > 0 {
+        font_findings.push(AuditFinding {
+            label: "@font-face"
+            detail: "Missing font-display: swap or optional"
+            value: "${missing_font_display} rule(s)"
+        })
+    }
+    results.push(make_perf_audit(
+        "font-display",
+        "Ensure text remains visible during webfont load",
+        "Leverage the font-display CSS feature to ensure text is user-visible while webfonts are loading.",
+        0,
+        .Binary,
+        .Scored { score: font_score },
+        missing_font_display.to_f64(),
+        "unitless",
+        if missing_font_display == 0 { "All font faces use font-display" } else { "${missing_font_display} font-face rule(s) missing font-display" },
+        font_findings,
+    ))
+
+    results
+}

@@ -1,0 +1,51 @@
+namespace pharos_cdp
+
+pub struct BrowserPool {
+    pub browser: playwright.Page
+    pub chrome_path: str
+}
+
+pub fn BrowserPool.start(config: CdpConfig) -> BrowserPool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let chrome_path = if config.chrome_path.trim().is_empty() {
+        detect_chrome_executable()
+    } else {
+        config.chrome_path.clone()
+    }
+    let browser = playwright.launch(chrome_path)?
+    BrowserPool { browser, chrome_path }
+}
+
+pub fn BrowserPool.audit_url(mut pool: BrowserPool, url: str, config: CdpConfig) -> CdpCapture
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, playwright.BrowserError } {
+    let ctx = pool.browser.new_context()?
+    defer {
+        try { pool.browser.close_context(ctx)? } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("pharos_cdp: failed to close context (I/O error)")
+            std.Malformed { .. } => std.sys.Stdio.eprintln("pharos_cdp: failed to close context (malformed payload)")
+            std.json.Bad { .. } => std.sys.Stdio.eprintln("pharos_cdp: failed to close context (bad JSON)")
+            playwright.BrowserError { message } => std.sys.Stdio.eprintln("pharos_cdp: failed to close context: $message")
+        }
+    }
+    let session = pool.browser.new_page(ctx)?
+    collect_page(mut pool.browser, session, url, config, ctx)?
+}
+
+pub fn BrowserPool.audit_urls(mut pool: BrowserPool, urls: Vec<str>, config: CdpConfig) -> Vec<CdpCapture>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, playwright.BrowserError } {
+    let out: Vec<CdpCapture> = []
+    for url in urls {
+        out.push(pool.audit_url(url, config)?)
+    }
+    out
+}
+
+pub fn BrowserPool.close(move pool: BrowserPool)
+    needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, playwright.BrowserError } {
+    let BrowserPool { browser, .. } = move pool
+    browser.close_fast()?
+}

@@ -1,0 +1,25 @@
+namespace pharos_wasm
+
+test "wasm_api html audit, render html, sarif, and compare roundtrip" {
+    let html = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="WASM test page.">
+  <title>WASM Test</title>
+</head>
+<body><main><h1>Hello WASM</h1></main></body>
+</html>
+"""
+    let lhr = audit_html_to_lhr(html, "https://example.com/", 0)
+    assert(lhr.contains("\"lighthouseVersion\""))
+    let page_html = render_html_from_lhr(lhr)?
+    assert(page_html.contains("<!DOCTYPE html>"))
+    let sarif = render_sarif_from_lhr(lhr)?
+    assert(sarif.contains("\"2.1.0\""))
+    let diff = compare_lhr_to_json(lhr, lhr)?
+    assert(diff.contains("\"categoryDeltas\""))
+    assert(pharos_abi_version() == 1)
+}

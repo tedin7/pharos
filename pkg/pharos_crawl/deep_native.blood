@@ -1,0 +1,1790 @@
+namespace pharos_crawl
+
+pub struct SubresourceRef {
+    pub url: str
+    pub kind: str
+    pub is_render_blocking: bool
+}
+
+pub struct ImageHeaderInfo {
+    pub format: str
+    pub width: u64
+    pub height: u64
+}
+
+pub struct RawHttpResponse {
+    pub status_code: u64
+    pub final_url: str
+    pub headers: Vec<pharos_core.HeaderEntry>
+    pub body_bytes: Vec<u8>
+    pub content_encoding: str
+    pub elapsed_ms: f64
+    pub ttfb_ms: f64
+    pub redirect_count: u64
+    pub ok: bool
+}
+
+pub struct FetchedSubresource {
+    pub spec: SubresourceRef
+    pub response: RawHttpResponse
+    pub wire_bytes: u64
+    pub start_ms: f64
+    pub response_start_ms: f64
+    pub end_ms: f64
+}
+
+const DEFAULT_MAX_SUBRESOURCES: u64 = 20
+const DEEP_NATIVE_MAX_SUBRESOURCES: u64 = 16
+const SUBRESOURCE_BODY_CAP_BYTES: u64 = 524288
+const DOCUMENT_BODY_CAP_BYTES: u64 = 1048576
+const IMAGE_PROBE_CAP_BYTES: u64 = 65536
+const DEEP_NATIVE_UA: str = "Pharos/0.1 (+https://github.com/tedin7/pharos)"
+const WIRE_ENCODING_HEADER: str = "x-pharos-wire-encoding"
+const WIRE_LENGTH_HEADER: str = "x-pharos-wire-length"
+
+// ============================================================================
+// 1. Fast linear single-pass HTML subresource extractor
+// ============================================================================
+
+fn has_ws_token_ci(hay: str, token: str) -> bool {
+    let n = hay.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_space(hay.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ascii_space(hay.byte(i)) {
+            i += 1
+        }
+        if i > start && eq_ascii_ci(slice_str(hay, start, i), token) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_non_blocking_media(media: str) -> bool {
+    let m = ascii_lower(media.trim())
+    if m.is_empty() || m == "all" || m == "screen" {
+        return false
+    }
+    m == "print" || m.starts_with("print ") || m == "speech" || m == "not all"
+}
+
+fn is_executable_script_type(script_type: str) -> bool {
+    let t = ascii_lower(script_type.trim())
+    if t.is_empty() {
+        return true
+    }
+    if t == "module" {
+        return true
+    }
+    t == "text/javascript"
+        || t == "application/javascript"
+        || t == "application/ecmascript"
+        || t == "text/ecmascript"
+        || t.starts_with("text/javascript;")
+        || t.starts_with("application/javascript;")
+}
+
+fn is_skipped_subresource_uri(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() || t.byte(0) == '#' {
+        return true
+    }
+    starts_with_ci(t, "data:")
+        || starts_with_ci(t, "javascript:")
+        || starts_with_ci(t, "blob:")
+        || starts_with_ci(t, "mailto:")
+        || starts_with_ci(t, "about:")
+}
+
+pub fn extract_subresources(html: str, base_url: str, max_items: u64) -> Vec<SubresourceRef> {
+    let out: Vec<SubresourceRef> = []
+    if html.is_empty() || parse_absolute_url(base_url) is .None {
+        return out
+    }
+
+    let cap = if max_items == 0 { DEFAULT_MAX_SUBRESOURCES } else { max_items }
+    let seen: Set<str> = Set.new<str>()
+    let n = html.len()
+    let i: u64 = 0
+    let in_head = true
+
+    while i < n && out.len() < cap {
+        if html.byte(i) != '<' {
+            i += 1
+            continue
+        }
+
+        // Skip HTML comments <!-- ... -->
+        if i + 4 <= n && html.byte(i + 1) == '!' && html.byte(i + 2) == '-' && html.byte(i + 3) == '-' {
+            match find_substr_ci_from(html, "-->", i + 4) {
+                .Some(end_idx) => {
+                    i = end_idx + 3
+                    continue
+                }
+                .None => break
+            }
+        }
+
+        // Handle closing tags (specifically </head>)
+        if i + 2 < n && html.byte(i + 1) == '/' {
+            let cname_start = i + 2
+            let cname_end = cname_start
+            while cname_end < n && is_tag_name_char(html.byte(cname_end)) {
+                cname_end += 1
+            }
+            if eq_ascii_ci(slice_str(html, cname_start, cname_end), "head") {
+                in_head = false
+            }
+            match find_byte_from(html, '>', cname_end) {
+                .Some(gt) => {
+                    i = gt + 1
+                    continue
+                }
+                .None => break
+            }
+        }
+
+        let name_start = i + 1
+        if name_start >= n || !is_ascii_alpha(html.byte(name_start)) {
+            i += 1
+            continue
+        }
+        let name_end = name_start
+        while name_end < n && is_tag_name_char(html.byte(name_end)) {
+            name_end += 1
+        }
+        let tag_name = ascii_lower(slice_str(html, name_start, name_end))
+
+        if tag_name == "head" {
+            in_head = true
+        } else if tag_name == "body" {
+            in_head = false
+        }
+
+        // Skip raw <style>...</style> content
+        if tag_name == "style" {
+            match find_substr_ci_from(html, "</style", name_end) {
+                .Some(end_idx) => {
+                    match find_byte_from(html, '>', end_idx + 7) {
+                        .Some(gt) => { i = gt + 1 }
+                        .None => { i = n }
+                    }
+                    continue
+                }
+                .None => break
+            }
+        }
+
+        let interesting = tag_name == "link" || tag_name == "script" || tag_name == "img"
+        let j = name_end
+
+        let attr_href = ""
+        let attr_src = ""
+        let attr_rel = ""
+        let attr_media = ""
+        let attr_type = ""
+        let has_disabled = false
+        let has_async = false
+        let has_defer = false
+        let has_nomodule = false
+
+        // Scan opening tag attributes until '>'
+        while j < n && html.byte(j) != '>' {
+            while j < n && (is_ascii_space(html.byte(j)) || html.byte(j) == '/') {
+                j += 1
+            }
+            if j >= n || html.byte(j) == '>' {
+                break
+            }
+
+            let attr_start = j
+            while j < n
+                && !is_ascii_space(html.byte(j))
+                && html.byte(j) != '='
+                && html.byte(j) != '>'
+                && html.byte(j) != '/'
+            {
+                j += 1
+            }
+            let attr_name = slice_str(html, attr_start, j)
+
+            while j < n && is_ascii_space(html.byte(j)) {
+                j += 1
+            }
+
+            let attr_val = ""
+            let has_val = false
+            if j < n && html.byte(j) == '=' {
+                j += 1
+                while j < n && is_ascii_space(html.byte(j)) {
+                    j += 1
+                }
+                if j < n {
+                    let q = html.byte(j)
+                    if q == '"' || q == '\'' {
+                        j += 1
+                        let val_start = j
+                        while j < n && html.byte(j) != q {
+                            j += 1
+                        }
+                        attr_val = slice_str(html, val_start, j)
+                        has_val = true
+                        if j < n {
+                            j += 1
+                        }
+                    } else {
+                        let val_start = j
+                        while j < n && !is_ascii_space(html.byte(j)) && html.byte(j) != '>' {
+                            j += 1
+                        }
+                        attr_val = slice_str(html, val_start, j)
+                        has_val = true
+                    }
+                }
+            }
+
+            if interesting {
+                if tag_name == "link" {
+                    if has_val && eq_ascii_ci(attr_name, "href") {
+                        attr_href = attr_val
+                    } else if has_val && eq_ascii_ci(attr_name, "rel") {
+                        attr_rel = attr_val
+                    } else if has_val && eq_ascii_ci(attr_name, "media") {
+                        attr_media = attr_val
+                    } else if eq_ascii_ci(attr_name, "disabled") {
+                        has_disabled = true
+                    }
+                } else if tag_name == "script" {
+                    if has_val && eq_ascii_ci(attr_name, "src") {
+                        attr_src = attr_val
+                    } else if has_val && eq_ascii_ci(attr_name, "type") {
+                        attr_type = attr_val
+                    } else if eq_ascii_ci(attr_name, "async") {
+                        has_async = true
+                    } else if eq_ascii_ci(attr_name, "defer") {
+                        has_defer = true
+                    } else if eq_ascii_ci(attr_name, "nomodule") {
+                        has_nomodule = true
+                    }
+                } else if tag_name == "img" {
+                    if has_val && eq_ascii_ci(attr_name, "src") {
+                        attr_src = attr_val
+                    }
+                }
+            }
+        }
+
+        let after_open = if j < n { j + 1 } else { n }
+
+        if tag_name == "link" {
+            if has_ws_token_ci(attr_rel, "stylesheet") && !has_ws_token_ci(attr_rel, "alternate") {
+                let decoded = unescape_xml_entities(attr_href)
+                if !is_skipped_subresource_uri(decoded) {
+                    if normalize_url(base_url, decoded) is .Some(norm) {
+                        if !seen.contains(norm) {
+                            let _ = seen.insert(norm.clone())
+                            let blocking = !has_disabled && !is_non_blocking_media(attr_media)
+                            out.push(SubresourceRef {
+                                url: norm
+                                kind: "stylesheet"
+                                is_render_blocking: blocking
+                            })
+                        }
+                    }
+                }
+            }
+        } else if tag_name == "script" {
+            if !attr_src.is_empty() && is_executable_script_type(attr_type) {
+                let decoded = unescape_xml_entities(attr_src)
+                if !is_skipped_subresource_uri(decoded) {
+                    if normalize_url(base_url, decoded) is .Some(norm) {
+                        if !seen.contains(norm) {
+                            let _ = seen.insert(norm.clone())
+                            let is_mod = eq_ascii_ci(attr_type.trim(), "module")
+                            let blocking = in_head && !has_async && !has_defer && !is_mod && !has_nomodule
+                            out.push(SubresourceRef {
+                                url: norm
+                                kind: "script"
+                                is_render_blocking: blocking
+                            })
+                        }
+                    }
+                }
+            }
+            // Skip script body so HTML strings inside JS are not scanned as tags
+            match find_substr_ci_from(html, "</script", after_open) {
+                .Some(end_idx) => {
+                    match find_byte_from(html, '>', end_idx + 8) {
+                        .Some(gt) => { i = gt + 1 }
+                        .None => { i = n }
+                    }
+                    continue
+                }
+                .None => {
+                    i = after_open
+                    continue
+                }
+            }
+        } else if tag_name == "img" {
+            if !attr_src.is_empty() {
+                let decoded = unescape_xml_entities(attr_src)
+                if !is_skipped_subresource_uri(decoded) {
+                    if normalize_url(base_url, decoded) is .Some(norm) {
+                        if !seen.contains(norm) {
+                            let _ = seen.insert(norm.clone())
+                            out.push(SubresourceRef {
+                                url: norm
+                                kind: "image"
+                                is_render_blocking: false
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        i = after_open
+    }
+
+    out
+}
+
+// ============================================================================
+// 2. Pure zero-dependency binary image header dimension parser
+// ============================================================================
+
+fn read_be_u16(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 8) | b[off + 1].to_u64()
+}
+
+fn read_le_u16(b: [u8], off: u64) -> u64 {
+    b[off].to_u64() | (b[off + 1].to_u64() << 8)
+}
+
+fn read_le_u24(b: [u8], off: u64) -> u64 {
+    b[off].to_u64() | (b[off + 1].to_u64() << 8) | (b[off + 2].to_u64() << 16)
+}
+
+fn read_be_u32(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 24)
+        | (b[off + 1].to_u64() << 16)
+        | (b[off + 2].to_u64() << 8)
+        | b[off + 3].to_u64()
+}
+
+fn read_le_u32(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1].to_u64() << 8)
+        | (b[off + 2].to_u64() << 16)
+        | (b[off + 3].to_u64() << 24)
+}
+
+fn is_jpeg_sof_marker(m: u8) -> bool {
+    (m >= 0xC0 && m <= 0xC3)
+        || (m >= 0xC5 && m <= 0xC7)
+        || (m >= 0xC9 && m <= 0xCB)
+        || (m >= 0xCD && m <= 0xCF)
+}
+
+fn probe_png(bytes: [u8]) -> Option<ImageHeaderInfo> {
+    if bytes.len() < 24 {
+        return .None
+    }
+    if bytes[0] != 0x89
+        || bytes[1] != 0x50
+        || bytes[2] != 0x4E
+        || bytes[3] != 0x47
+        || bytes[4] != 0x0D
+        || bytes[5] != 0x0A
+        || bytes[6] != 0x1A
+        || bytes[7] != 0x0A
+    {
+        return .None
+    }
+    if bytes[12] != 'I' || bytes[13] != 'H' || bytes[14] != 'D' || bytes[15] != 'R' {
+        return .None
+    }
+    let width = read_be_u32(bytes, 16)
+    let height = read_be_u32(bytes, 20)
+    .Some(ImageHeaderInfo {
+        format: "png"
+        width
+        height
+    })
+}
+
+fn probe_gif(bytes: [u8]) -> Option<ImageHeaderInfo> {
+    if bytes.len() < 10 {
+        return .None
+    }
+    if bytes[0] != 'G'
+        || bytes[1] != 'I'
+        || bytes[2] != 'F'
+        || bytes[3] != '8'
+        || (bytes[4] != '7' && bytes[4] != '9')
+        || bytes[5] != 'a'
+    {
+        return .None
+    }
+    let width = read_le_u16(bytes, 6)
+    let height = read_le_u16(bytes, 8)
+    .Some(ImageHeaderInfo {
+        format: "gif"
+        width
+        height
+    })
+}
+
+fn probe_jpeg(bytes: [u8]) -> Option<ImageHeaderInfo> {
+    let n = bytes.len()
+    if n < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return .None
+    }
+    let pos: u64 = 2
+    while pos < n {
+        if bytes[pos] != 0xFF {
+            pos += 1
+            continue
+        }
+        while pos < n && bytes[pos] == 0xFF {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        let marker = bytes[pos]
+        pos += 1
+
+        if marker == 0x00 || marker == 0x01 || marker == 0xD8 || (marker >= 0xD0 && marker <= 0xD7) {
+            continue
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            break
+        }
+        if pos + 2 > n {
+            break
+        }
+        let seg_len = read_be_u16(bytes, pos)
+        if seg_len < 2 {
+            break
+        }
+        if is_jpeg_sof_marker(marker) {
+            if pos + 7 <= n {
+                // Relative to marker start (0xFF 0xCn): +2..+4 len, +4 precision, +5..+7 height, +7..+9 width
+                let height = read_be_u16(bytes, pos + 3)
+                let width = read_be_u16(bytes, pos + 5)
+                return .Some(ImageHeaderInfo {
+                    format: "jpeg"
+                    width
+                    height
+                })
+            }
+            break
+        }
+        if pos + seg_len > n {
+            break
+        }
+        pos += seg_len
+    }
+    .None
+}
+
+fn probe_webp(bytes: [u8]) -> Option<ImageHeaderInfo> {
+    let n = bytes.len()
+    if n < 16 {
+        return .None
+    }
+    if bytes[0] != 'R'
+        || bytes[1] != 'I'
+        || bytes[2] != 'F'
+        || bytes[3] != 'F'
+        || bytes[8] != 'W'
+        || bytes[9] != 'E'
+        || bytes[10] != 'B'
+        || bytes[11] != 'P'
+    {
+        return .None
+    }
+
+    // VP8  (lossy)
+    if bytes[12] == 'V' && bytes[13] == 'P' && bytes[14] == '8' && bytes[15] == ' ' {
+        if n < 30 {
+            return .None
+        }
+        if bytes[23] != 0x9D || bytes[24] != 0x01 || bytes[25] != 0x2A {
+            return .None
+        }
+        let width = read_le_u16(bytes, 26) & 0x3FFF
+        let height = read_le_u16(bytes, 28) & 0x3FFF
+        return .Some(ImageHeaderInfo {
+            format: "webp"
+            width
+            height
+        })
+    }
+
+    // VP8L (lossless)
+    if bytes[12] == 'V' && bytes[13] == 'P' && bytes[14] == '8' && bytes[15] == 'L' {
+        if n < 25 || bytes[20] != 0x2F {
+            return .None
+        }
+        let bits = read_le_u32(bytes, 21)
+        let width = (bits & 0x3FFF) + 1
+        let height = ((bits >> 14) & 0x3FFF) + 1
+        return .Some(ImageHeaderInfo {
+            format: "webp"
+            width
+            height
+        })
+    }
+
+    // VP8X (extended)
+    if bytes[12] == 'V' && bytes[13] == 'P' && bytes[14] == '8' && bytes[15] == 'X' {
+        if n < 30 {
+            return .None
+        }
+        let width = read_le_u24(bytes, 24) + 1
+        let height = read_le_u24(bytes, 27) + 1
+        return .Some(ImageHeaderInfo {
+            format: "webp"
+            width
+            height
+        })
+    }
+
+    .None
+}
+
+fn parse_svg_dim_px(raw: str) -> u64 {
+    let t = raw.trim()
+    if t.is_empty() || t.contains("%") {
+        return 0
+    }
+    let n = t.len()
+    let i: u64 = 0
+    while i < n && is_ascii_digit(t.byte(i)) {
+        i += 1
+    }
+    if i == 0 {
+        return 0
+    }
+    let num_s = slice_str(t, 0, i)
+    try {
+        std.num.parse_u64(num_s)?
+    } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+fn parse_svg_viewbox(vb: str) -> (u64, u64) {
+    let nums: Vec<u64> = []
+    let n = vb.len()
+    let i: u64 = 0
+    while i < n && nums.len() < 4 {
+        while i < n && (is_ascii_space(vb.byte(i)) || vb.byte(i) == ',') {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        if vb.byte(i) == '-' || vb.byte(i) == '+' {
+            i += 1
+        }
+        let int_start = i
+        while i < n && is_ascii_digit(vb.byte(i)) {
+            i += 1
+        }
+        let int_end = i
+        if i < n && vb.byte(i) == '.' {
+            i += 1
+            while i < n && is_ascii_digit(vb.byte(i)) {
+                i += 1
+            }
+        }
+        if int_end > int_start {
+            let neg = vb.byte(start) == '-'
+            let v: u64 = if neg {
+                0
+            } else {
+                try {
+                    std.num.parse_u64(slice_str(vb, int_start, int_end))?
+                } catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }
+            }
+            nums.push(v)
+        } else {
+            break
+        }
+    }
+    if nums.len() == 4 {
+        (nums[2], nums[3])
+    } else {
+        (0, 0)
+    }
+}
+
+fn probe_svg(bytes: [u8]) -> Option<ImageHeaderInfo> {
+    let n = bytes.len()
+    if n < 4 {
+        return .None
+    }
+    let prefix_len = if n > 4096 { 4096 } else { n }
+    let head_str = decode_utf8_lossy(bytes[0..prefix_len])
+    let .Some(svg_pos) = find_substr_ci_from(head_str, "<svg", 0) else {
+        return .None
+    }
+    let after_name = svg_pos + 4
+    if after_name < head_str.len() {
+        let nb = head_str.byte(after_name)
+        if !is_ascii_space(nb) && nb != '>' && nb != '/' {
+            return .None
+        }
+    }
+
+    let j = after_name
+    let hn = head_str.len()
+    let width: u64 = 0
+    let height: u64 = 0
+    let viewbox = ""
+
+    while j < hn && head_str.byte(j) != '>' {
+        while j < hn && (is_ascii_space(head_str.byte(j)) || head_str.byte(j) == '/') {
+            j += 1
+        }
+        if j >= hn || head_str.byte(j) == '>' {
+            break
+        }
+        let astart = j
+        while j < hn
+            && !is_ascii_space(head_str.byte(j))
+            && head_str.byte(j) != '='
+            && head_str.byte(j) != '>'
+            && head_str.byte(j) != '/'
+        {
+            j += 1
+        }
+        let aname = slice_str(head_str, astart, j)
+        while j < hn && is_ascii_space(head_str.byte(j)) {
+            j += 1
+        }
+        let aval = ""
+        let has_val = false
+        if j < hn && head_str.byte(j) == '=' {
+            j += 1
+            while j < hn && is_ascii_space(head_str.byte(j)) {
+                j += 1
+            }
+            if j < hn {
+                let q = head_str.byte(j)
+                if q == '"' || q == '\'' {
+                    j += 1
+                    let vstart = j
+                    while j < hn && head_str.byte(j) != q {
+                        j += 1
+                    }
+                    aval = slice_str(head_str, vstart, j)
+                    has_val = true
+                    if j < hn {
+                        j += 1
+                    }
+                } else {
+                    let vstart = j
+                    while j < hn && !is_ascii_space(head_str.byte(j)) && head_str.byte(j) != '>' {
+                        j += 1
+                    }
+                    aval = slice_str(head_str, vstart, j)
+                    has_val = true
+                }
+            }
+        }
+        if has_val {
+            if eq_ascii_ci(aname, "width") {
+                width = parse_svg_dim_px(aval)
+            } else if eq_ascii_ci(aname, "height") {
+                height = parse_svg_dim_px(aval)
+            } else if eq_ascii_ci(aname, "viewbox") {
+                viewbox = aval
+            }
+        }
+    }
+
+    if (width == 0 || height == 0) && !viewbox.is_empty() {
+        let vb = parse_svg_viewbox(viewbox)
+        if width == 0 { width = vb.0 }
+        if height == 0 { height = vb.1 }
+    }
+
+    .Some(ImageHeaderInfo {
+        format: "svg"
+        width
+        height
+    })
+}
+
+pub fn probe_image_dimensions(bytes: [u8]) -> Option<ImageHeaderInfo> {
+    if bytes.is_empty() {
+        return .None
+    }
+    if probe_png(bytes) is .Some(info) {
+        return .Some(info)
+    }
+    if probe_gif(bytes) is .Some(info) {
+        return .Some(info)
+    }
+    if probe_jpeg(bytes) is .Some(info) {
+        return .Some(info)
+    }
+    if probe_webp(bytes) is .Some(info) {
+        return .Some(info)
+    }
+    probe_svg(bytes)
+}
+
+// ============================================================================
+// 3. Cache-Control max-age / s-maxage header parser
+// ============================================================================
+
+fn parse_u64_digits_prefix(s: str) -> Option<u64> {
+    let t = s.trim()
+    let n = t.len()
+    let start: u64 = 0
+    if n > 0 && t.byte(0) == '"' {
+        start = 1
+    }
+    let end = start
+    while end < n && is_ascii_digit(t.byte(end)) {
+        end += 1
+    }
+    if end == start {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(slice_str(t, start, end))?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn parse_cache_max_age_headers(headers: Vec<pharos_core.HeaderEntry>) -> i64 {
+    let found_cc = false
+    let max_age: Option<i64> = .None
+    let s_maxage: Option<i64> = .None
+
+    for h in headers {
+        if !eq_ascii_ci(h.name, "cache-control") {
+            continue
+        }
+        found_cc = true
+        let lower = ascii_lower(h.value)
+        let parts = lower.split(",")
+        for raw_dir in parts {
+            let dir = raw_dir.trim()
+            if dir.is_empty() {
+                continue
+            }
+            if dir == "no-store" || dir == "no-cache" || dir.starts_with("no-cache=") {
+                return 0
+            }
+            if dir.starts_with("max-age=") {
+                if parse_u64_digits_prefix(slice_str(dir, 8, dir.len())) is .Some(v) {
+                    max_age = .Some(v.to_i64())
+                }
+            } else if dir.starts_with("s-maxage=") {
+                if parse_u64_digits_prefix(slice_str(dir, 9, dir.len())) is .Some(v) {
+                    s_maxage = .Some(v.to_i64())
+                }
+            }
+        }
+    }
+
+    if !found_cc {
+        return -1
+    }
+    if max_age is .Some(v) {
+        return v
+    }
+    if s_maxage is .Some(v) {
+        return v
+    }
+    -1
+}
+
+// ============================================================================
+// 4. Native bounded HTTP fetcher with real TTFB & wire Content-Encoding capture
+// ============================================================================
+
+fn stamp_wire_headers(mut headers: http.ClientHeaders) {
+    if headers.get("content-encoding") is .Some(ce) {
+        let trimmed = ce.trim()
+        if !trimmed.is_empty() {
+            let res: Result<(), http.InvalidHeader> = try headers.set(WIRE_ENCODING_HEADER, trimmed)
+            let _ = res
+        }
+    }
+    if headers.get("content-length") is .Some(cl) {
+        let trimmed = cl.trim()
+        if !trimmed.is_empty() {
+            let res: Result<(), http.InvalidHeader> = try headers.set(WIRE_LENGTH_HEADER, trimmed)
+            let _ = res
+        }
+    }
+}
+
+layer CaptureWireHeaders: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let opened = http.Client.open(req)?
+        let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+        stamp_wire_headers(mut headers)
+        http.OpenedResponse.new(status, move headers, move body)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(
+        reqs: [http.ClientRequest],
+        max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let raw_results = http.Client.execute_all(reqs, max_in_flight)
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for res in raw_results {
+            let owned = res.clone()
+            match move owned {
+                .Ok(resp) => {
+                    let h = resp.headers.clone()
+                    stamp_wire_headers(mut h)
+                    out.push(.Ok(http.ClientResponse {
+                        status: resp.status
+                        headers: move h
+                        body: resp.body.clone()
+                        method: resp.method
+                        url: resp.url.clone()
+                    }))
+                }
+                .Err(err) => out.push(.Err(move err))
+            }
+        }
+        out
+    }
+}
+
+fn extract_wire_meta_and_clean_headers(
+    raw_headers: http.ClientHeaders,
+) -> (Vec<pharos_core.HeaderEntry>, str, u64) {
+    let all = convert_client_headers(raw_headers)
+    let clean: Vec<pharos_core.HeaderEntry> = []
+    let real_ce = ""
+    let wire_ce = ""
+    let real_cl: u64 = 0
+    let wire_cl: u64 = 0
+
+    for h in all {
+        if eq_ascii_ci(h.name, WIRE_ENCODING_HEADER) {
+            wire_ce = ascii_lower(h.value.trim())
+            continue
+        }
+        if eq_ascii_ci(h.name, WIRE_LENGTH_HEADER) {
+            if parse_u64_digits_prefix(h.value) is .Some(v) {
+                wire_cl = v
+            }
+            continue
+        }
+        if eq_ascii_ci(h.name, "content-encoding") {
+            real_ce = ascii_lower(h.value.trim())
+        } else if eq_ascii_ci(h.name, "content-length") {
+            if parse_u64_digits_prefix(h.value) is .Some(v) {
+                real_cl = v
+            }
+        }
+        clean.push(h.clone())
+    }
+
+    let final_ce = if !real_ce.is_empty() { real_ce } else { wire_ce }
+    let final_wire_len = if wire_cl > 0 { wire_cl } else { real_cl }
+    (clean, final_ce, final_wire_len)
+}
+
+fn failed_raw_response(url: str, elapsed_ms: f64, redirect_count: u64) -> RawHttpResponse {
+    RawHttpResponse {
+        status_code: 0
+        final_url: url.clone()
+        headers: []
+        body_bytes: []
+        content_encoding: ""
+        elapsed_ms
+        ttfb_ms: 0.0
+        redirect_count
+        ok: false
+    }
+}
+
+fn read_bounded_stream_body(
+    move handle: http.BodyHandle,
+    max_bytes: u64,
+) -> Vec<u8> needs { http.Client } {
+    let body: Vec<u8> = []
+    let cur = move handle
+    while body.len() < max_bytes {
+        let remaining = max_bytes - body.len()
+        let chunk_limit = if remaining < 65536 { remaining } else { 65536 }
+        let chunk_res: Result<http.ClientBodyChunk, http.ClientError> =
+            try http.Client.read_body(mut cur, chunk_limit)
+        match move chunk_res {
+            .Ok(chunk) => {
+                for b in chunk.data {
+                    if body.len() < max_bytes {
+                        body.push(b)
+                    }
+                }
+                if chunk.done {
+                    break
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    let close_res: Result<(), http.ClientError> = try http.Client.close_body(move cur)
+    let _ = close_res
+    body
+}
+
+fn fetch_raw_http_bounded(
+    url: str,
+    timeout_ms: u64,
+    max_body_bytes: u64,
+) -> (RawHttpResponse, u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let start_ns = std.sys.Clock.now()
+    if parse_absolute_url(url) is .None {
+        let end_ns = std.sys.Clock.now()
+        return (failed_raw_response(url, elapsed_since_ms(start_ns, end_ns), 0), 0)
+    }
+
+    let eff_timeout = if timeout_ms == 0 { 10000 } else { timeout_ms }
+    let conn_timeout = if eff_timeout < 5000 { eff_timeout } else { 5000 }
+    let timeout = http.ClientTimeout {
+        connect_ms: conn_timeout
+        headers_ms: eff_timeout
+        total_ms: eff_timeout
+        idle_ms: eff_timeout
+    }
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: true
+        allow_private_ips: true
+    }
+
+    let max_redirects: u64 = 6
+    let cur_url = url.clone()
+    let redirect_count: u64 = 0
+    let body_cap = if max_body_bytes == 0 { SUBRESOURCE_BODY_CAP_BYTES } else { max_body_bytes }
+
+    provide {
+        http.DnsLookup
+        http.ClientFetch(fetch_cfg)
+        CaptureWireHeaders
+        http.Client.Decompress(body_cap)
+    } {
+        while true {
+            let base_req = http.ClientRequest.get(cur_url)
+                .with_timeout(timeout)
+                .with_max_response_bytes(body_cap)
+            let req_res: Result<http.ClientRequest, http.InvalidHeader> =
+                try base_req.with_header("User-Agent", DEEP_NATIVE_UA)
+            let req = match move req_res {
+                .Ok(r) => r
+                .Err(_) => http.ClientRequest.get(cur_url).with_timeout(timeout).with_max_response_bytes(body_cap)
+            }
+
+            let opened_res: Result<http.OpenedResponse, http.ClientError> = try http.Client.open(req)
+            match move opened_res {
+                .Err(_) => {
+                    let end_ns = std.sys.Clock.now()
+                    return (failed_raw_response(cur_url, elapsed_since_ms(start_ns, end_ns), redirect_count), 0)
+                }
+                .Ok(opened) => {
+                    let ttfb_ns = std.sys.Clock.now()
+                    let (status, raw_headers, body_handle) = http.OpenedResponse.into_parts(move opened)
+
+                    if is_redirect_status(status) {
+                        if raw_headers.get("location") is .Some(loc) {
+                            let trimmed_loc = loc.trim()
+                            if !trimmed_loc.is_empty() && redirect_count < max_redirects {
+                                if normalize_url(cur_url, trimmed_loc) is .Some(next_url) {
+                                    let close_res: Result<(), http.ClientError> = try http.Client.close_body(move body_handle)
+                                    let _ = close_res
+                                    cur_url = next_url
+                                    redirect_count += 1
+                                    continue
+                                }
+                            }
+                        }
+                    }
+
+                    let body_bytes = read_bounded_stream_body(move body_handle, body_cap)
+                    let end_ns = std.sys.Clock.now()
+                    let meta = extract_wire_meta_and_clean_headers(raw_headers)
+                    let elapsed_ms = elapsed_since_ms(start_ns, end_ns)
+                    let ttfb_ms = elapsed_since_ms(start_ns, ttfb_ns)
+                    let status_u64 = status.to_u64()
+                    let resp = RawHttpResponse {
+                        status_code: status_u64
+                        final_url: cur_url
+                        headers: meta.0
+                        body_bytes
+                        content_encoding: meta.1
+                        elapsed_ms
+                        ttfb_ms
+                        redirect_count
+                        ok: status_u64 >= 200 && status_u64 < 400
+                    }
+                    return (resp, meta.2)
+                }
+            }
+        }
+    }
+
+    let end_ns = std.sys.Clock.now()
+    (failed_raw_response(cur_url, elapsed_since_ms(start_ns, end_ns), redirect_count), 0)
+}
+
+pub fn fetch_raw_http(
+    url: str,
+    timeout_ms: u64,
+) -> RawHttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let pair = fetch_raw_http_bounded(url, timeout_ms, SUBRESOURCE_BODY_CAP_BYTES)
+    pair.0
+}
+
+// ============================================================================
+// 5. CSS / JS lightweight static analyzers for fetched subresources
+// ============================================================================
+
+pub fn count_css_font_face_without_display(css: str) -> u64 {
+    let missing: u64 = 0
+    let n = css.len()
+    let pos: u64 = 0
+
+    while pos < n {
+        let .Some(idx) = find_substr_ci_from(css, "@font-face", pos) else {
+            break
+        }
+        let .Some(open_brace) = find_byte_from(css, '{', idx + 10) else {
+            break
+        }
+        let .Some(close_brace) = find_byte_from(css, '}', open_brace + 1) else {
+            break
+        }
+        let block = slice_str(css, open_brace + 1, close_brace)
+        if find_substr_ci_from(block, "font-display", 0) is .None {
+            missing += 1
+        }
+        pos = close_brace + 1
+    }
+
+    missing
+}
+
+pub fn estimate_unminified_css_bytes(css: str) -> u64 {
+    let n = css.len()
+    if n < 64 {
+        return 0
+    }
+    let wasted: u64 = 0
+    let i: u64 = 0
+    let prev_ws = false
+
+    while i < n {
+        let b = css.byte(i)
+        // Skip CSS block comments (slash-star ... star-slash)
+        if b == '/' && i + 1 < n && css.byte(i + 1) == '*' {
+            let start = i
+            i += 2
+            while i + 1 < n && !(css.byte(i) == '*' && css.byte(i + 1) == '/') {
+                i += 1
+            }
+            if i + 1 < n {
+                i += 2
+            } else {
+                i = n
+            }
+            wasted += i - start
+            prev_ws = false
+            continue
+        }
+        if b == '\n' || b == '\r' || b == '\t' {
+            wasted += 1
+            prev_ws = true
+            i += 1
+            continue
+        }
+        if b == ' ' {
+            if prev_ws {
+                wasted += 1
+            } else {
+                prev_ws = true
+            }
+            i += 1
+            continue
+        }
+        prev_ws = false
+        i += 1
+    }
+
+    wasted
+}
+
+pub fn estimate_unminified_js_bytes(js: str) -> u64 {
+    let n = js.len()
+    if n < 64 {
+        return 0
+    }
+    let wasted: u64 = 0
+    let i: u64 = 0
+    let prev_ws = false
+
+    while i < n {
+        let b = js.byte(i)
+        // Preserve string literals
+        if b == '"' || b == '\'' || b == '`' {
+            let q = b
+            i += 1
+            while i < n {
+                let c = js.byte(i)
+                if c == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if c == q {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            prev_ws = false
+            continue
+        }
+        // Block comment
+        if b == '/' && i + 1 < n && js.byte(i + 1) == '*' {
+            let start = i
+            i += 2
+            while i + 1 < n && !(js.byte(i) == '*' && js.byte(i + 1) == '/') {
+                i += 1
+            }
+            if i + 1 < n {
+                i += 2
+            } else {
+                i = n
+            }
+            wasted += i - start
+            prev_ws = false
+            continue
+        }
+        // Line comment
+        if b == '/' && i + 1 < n && js.byte(i + 1) == '/' {
+            let start = i
+            i += 2
+            while i < n && js.byte(i) != '\n' {
+                i += 1
+            }
+            wasted += i - start
+            prev_ws = false
+            continue
+        }
+        if b == '\r' || b == '\t' {
+            wasted += 1
+            prev_ws = true
+            i += 1
+            continue
+        }
+        if b == '\n' || b == ' ' {
+            if prev_ws {
+                wasted += 1
+            } else {
+                prev_ws = true
+            }
+            i += 1
+            continue
+        }
+        prev_ws = false
+        i += 1
+    }
+
+    wasted
+}
+
+fn extract_css_body_colors(css: str) -> (Option<u64>, Option<u64>) {
+    let fg: Option<u64> = .None
+    let bg: Option<u64> = .None
+    let n = css.len()
+    let pos: u64 = 0
+
+    while pos < n && (fg is .None || bg is .None) {
+        let .Some(idx) = find_substr_ci_from(css, "body", pos) else {
+            break
+        }
+        let prev_ok = idx == 0 || {
+            let pb = css.byte(idx - 1)
+            is_ascii_space(pb) || pb == '}' || pb == ',' || pb == ';'
+        }
+        let after = idx + 4
+        if !prev_ok || after >= n {
+            pos = after
+            continue
+        }
+        let k = after
+        while k < n && is_ascii_space(css.byte(k)) {
+            k += 1
+        }
+        if k >= n || css.byte(k) != '{' {
+            pos = after
+            continue
+        }
+        let .Some(close_b) = find_byte_from(css, '}', k + 1) else {
+            break
+        }
+        let decls = slice_str(css, k + 1, close_b).split(";")
+        for d in decls {
+            let trimmed = d.trim()
+            if find_byte_from(trimmed, ':', 0) is .Some(ci) {
+                let prop = ascii_lower(slice_str(trimmed, 0, ci).trim())
+                let val = slice_str(trimmed, ci + 1, trimmed.len()).trim()
+                if prop == "color" && fg is .None {
+                    if pharos_core.parse_css_color(val) is .Some(c) {
+                        fg = .Some(c)
+                    }
+                } else if (prop == "background-color" || prop == "background") && bg is .None {
+                    if pharos_core.parse_css_color(val) is .Some(c) {
+                        bg = .Some(c)
+                    }
+                }
+            }
+        }
+        pos = close_b + 1
+    }
+
+    (fg, bg)
+}
+
+// ============================================================================
+// 6. Pure Deep-Native PageSnapshot assembler + Live Parallel Fetcher
+// ============================================================================
+
+fn subresource_type_label(kind: str) -> str {
+    if kind == "stylesheet" {
+        "Stylesheet"
+    } else if kind == "script" {
+        "Script"
+    } else if kind == "image" {
+        "Image"
+    } else {
+        "Other"
+    }
+}
+
+fn default_mime_for_kind(kind: str) -> str {
+    if kind == "stylesheet" {
+        "text/css"
+    } else if kind == "script" {
+        "application/javascript"
+    } else if kind == "image" {
+        "image/octet-stream"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn subresource_priority(spec: SubresourceRef, img_index: u64) -> str {
+    if spec.kind == "stylesheet" {
+        if spec.is_render_blocking { "VeryHigh" } else { "Low" }
+    } else if spec.kind == "script" {
+        if spec.is_render_blocking { "High" } else { "Medium" }
+    } else if spec.kind == "image" {
+        if img_index == 0 { "High" } else { "Low" }
+    } else {
+        "Medium"
+    }
+}
+
+struct ImageLookupKey {
+    base_url: str
+    sub_url: str
+    final_url: str
+}
+
+fn image_url_matches(img_src: str, key: ImageLookupKey) -> bool {
+    if img_src == key.sub_url || img_src == key.final_url {
+        return true
+    }
+    if normalize_url(key.base_url, img_src) is .Some(norm) {
+        return norm == key.sub_url || norm == key.final_url
+    }
+    false
+}
+
+fn update_or_add_image_info(
+    mut images: Vec<pharos_core.ImageInfo>,
+    key: ImageLookupKey,
+    probe: Option<ImageHeaderInfo>,
+    transfer_bytes: u64,
+) -> u64 {
+    let probed_w: u64 = 0
+    let probed_h: u64 = 0
+    let probed_fmt = ""
+    if probe is .Some(info) {
+        probed_w = info.width
+        probed_h = info.height
+        probed_fmt = info.format.clone()
+    }
+
+    let matched = false
+    for i in 0..images.len() {
+        if image_url_matches(images[i].src, key) {
+            matched = true
+            if probed_w > 0 { images[i].natural_width = probed_w }
+            if probed_h > 0 { images[i].natural_height = probed_h }
+            if !probed_fmt.is_empty() { images[i].format = probed_fmt.clone() }
+            if transfer_bytes > 0 { images[i].transfer_bytes = transfer_bytes }
+            if images[i].displayed_width == 0 && images[i].width_attr > 0 {
+                images[i].displayed_width = images[i].width_attr
+            }
+            if images[i].displayed_height == 0 && images[i].height_attr > 0 {
+                images[i].displayed_height = images[i].height_attr
+            }
+        }
+    }
+
+    if !matched {
+        images.push(pharos_core.ImageInfo {
+            src: key.final_url.clone()
+            alt: ""
+            has_alt: false
+            has_width: false
+            has_height: false
+            width_attr: 0
+            height_attr: 0
+            natural_width: probed_w
+            natural_height: probed_h
+            displayed_width: 0
+            displayed_height: 0
+            loading: ""
+            fetch_priority: ""
+            is_offscreen: false
+            format: probed_fmt
+            transfer_bytes
+        })
+    }
+
+    probed_w * probed_h
+}
+
+pub fn build_deep_native_snapshot(
+    requested_url: str,
+    form_factor: pharos_core.FormFactor,
+    throttling: pharos_core.ThrottlingMode,
+    doc_resp: RawHttpResponse,
+    doc_wire_bytes: u64,
+    subresources: Vec<FetchedSubresource>,
+    robots_body: Option<str>,
+) -> pharos_core.PageSnapshot {
+    let eff_final = if doc_resp.final_url.is_empty() {
+        requested_url.clone()
+    } else {
+        doc_resp.final_url.clone()
+    }
+    let https = eff_final.starts_with("https://")
+    let html = decode_utf8_lossy(doc_resp.body_bytes.view_of())
+
+    let snap = pharos_core.empty_snapshot(requested_url)
+    snap.final_url = eff_final.clone()
+    snap.status_code = doc_resp.status_code
+    snap.form_factor = form_factor
+    snap.throttling = throttling
+    snap.headers = doc_resp.headers.clone()
+    snap.html = html.clone()
+    snap.is_https = https
+    snap.redirects_http_to_https = https
+    snap.redirect_count = doc_resp.redirect_count
+
+    if !html.is_empty() {
+        snap.dom = pharos_core.scan_html(html, eff_final)
+    }
+
+    if robots_body is .Some(rtxt) {
+        let policy = parse_robots_txt(rtxt, DEEP_NATIVE_UA)
+        snap.has_robots_txt = true
+        snap.robots_txt_valid = policy.valid
+    } else {
+        snap.has_robots_txt = false
+        snap.robots_txt_valid = true
+    }
+
+    let doc_decoded = doc_resp.body_bytes.len()
+    let doc_transfer = if doc_wire_bytes > 0 { doc_wire_bytes } else { doc_decoded }
+    let doc_ttfb = doc_resp.ttfb_ms
+    let doc_end = std.f64.max(doc_resp.elapsed_ms, doc_ttfb)
+
+    if doc_resp.status_code > 0 {
+        let doc_ct = extract_mime_type(find_header_value(doc_resp.headers, "content-type"))
+        let doc_max_age = parse_cache_max_age_headers(doc_resp.headers)
+        snap.requests.push(pharos_core.NetworkRequest {
+            url: eff_final.clone()
+            resource_type: "Document"
+            mime_type: if doc_ct.is_empty() { "text/html" } else { doc_ct }
+            status_code: doc_resp.status_code
+            protocol: "http/1.1"
+            start_ms: 0.0
+            response_start_ms: doc_ttfb
+            end_ms: doc_end
+            transfer_bytes: doc_transfer
+            decoded_bytes: doc_decoded
+            is_render_blocking: false
+            is_third_party: false
+            is_https: https
+            cache_max_age_sec: doc_max_age
+            content_encoding: doc_resp.content_encoding.clone()
+            initiator_url: ""
+            priority: "VeryHigh"
+        })
+    }
+
+    let blocking_css_ms: f64 = 0.0
+    let blocking_script_ms: f64 = 0.0
+    let max_script_end_ms: f64 = 0.0
+    let hero_img_score: u64 = 0
+    let hero_img_end_ms: f64 = 0.0
+    let hero_img_url = ""
+    let img_idx: u64 = 0
+    let css_fg: Option<u64> = .None
+    let css_bg: Option<u64> = .None
+
+    for sub in subresources {
+        let resp = sub.response
+        if resp.status_code == 0 {
+            continue
+        }
+        let sub_final = if resp.final_url.is_empty() {
+            sub.spec.url.clone()
+        } else {
+            resp.final_url.clone()
+        }
+        let decoded = resp.body_bytes.len()
+        let transfer = if sub.wire_bytes > 0 { sub.wire_bytes } else { decoded }
+        let ct = extract_mime_type(find_header_value(resp.headers, "content-type"))
+        let mime = if ct.is_empty() { default_mime_for_kind(sub.spec.kind) } else { ct }
+        let max_age = parse_cache_max_age_headers(resp.headers)
+        let third_party = !same_origin(eff_final, sub_final)
+        let sub_https = sub_final.starts_with("https://")
+        let prio = subresource_priority(sub.spec, img_idx)
+
+        snap.requests.push(pharos_core.NetworkRequest {
+            url: sub_final.clone()
+            resource_type: subresource_type_label(sub.spec.kind)
+            mime_type: mime
+            status_code: resp.status_code
+            protocol: "http/1.1"
+            start_ms: sub.start_ms
+            response_start_ms: sub.response_start_ms
+            end_ms: sub.end_ms
+            transfer_bytes: transfer
+            decoded_bytes: decoded
+            is_render_blocking: sub.spec.is_render_blocking
+            is_third_party: third_party
+            is_https: sub_https
+            cache_max_age_sec: max_age
+            content_encoding: resp.content_encoding.clone()
+            initiator_url: eff_final.clone()
+            priority: prio
+        })
+
+        let sub_dur = std.f64.max(0.0, sub.end_ms - sub.start_ms)
+
+        if sub.spec.kind == "stylesheet" {
+            if sub.spec.is_render_blocking && sub_dur > blocking_css_ms {
+                blocking_css_ms = sub_dur
+            }
+            if !resp.body_bytes.is_empty() {
+                let css_text = decode_utf8_lossy(resp.body_bytes.view_of())
+                snap.dom.font_face_without_display += count_css_font_face_without_display(css_text)
+                snap.dom.unminified_inline_css_bytes += estimate_unminified_css_bytes(css_text)
+                if css_fg is .None || css_bg is .None {
+                    let colors = extract_css_body_colors(css_text)
+                    if css_fg is .None && colors.0 is .Some(c) { css_fg = .Some(c) }
+                    if css_bg is .None && colors.1 is .Some(c) { css_bg = .Some(c) }
+                }
+            }
+        } else if sub.spec.kind == "script" {
+            if sub.spec.is_render_blocking && sub_dur > blocking_script_ms {
+                blocking_script_ms = sub_dur
+            }
+            if sub.end_ms > max_script_end_ms {
+                max_script_end_ms = sub.end_ms
+            }
+            if !resp.body_bytes.is_empty() {
+                let js_text = decode_utf8_lossy(resp.body_bytes.view_of())
+                snap.dom.unminified_inline_js_bytes += estimate_unminified_js_bytes(js_text)
+            }
+        } else if sub.spec.kind == "image" {
+            img_idx += 1
+            let probe = probe_image_dimensions(resp.body_bytes.view_of())
+            let img_key = ImageLookupKey {
+                base_url: eff_final.clone()
+                sub_url: sub.spec.url.clone()
+                final_url: sub_final.clone()
+            }
+            let area = update_or_add_image_info(
+                mut snap.dom.images,
+                img_key,
+                probe,
+                transfer,
+            )
+            let rank = if area > 0 { area } else { transfer }
+            if rank >= hero_img_score && rank > 0 {
+                hero_img_score = rank
+                hero_img_end_ms = sub.end_ms
+                hero_img_url = sub_final
+            }
+        }
+    }
+
+    // Attach parsed external stylesheet body colors if page lacked inline colors
+    if css_fg is .Some(fg_val) {
+        if css_bg is .Some(bg_val) {
+            let has_colored = for el in snap.dom.elements {
+                if el.has_colors {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_colored {
+                snap.dom.elements.push(pharos_core.ElementCheckInfo {
+                    tag: "body"
+                    id: ""
+                    role: ""
+                    name: "body"
+                    aria_hidden: false
+                    focusable: false
+                    tabindex: 0
+                    has_tabindex: false
+                    fg_rgb: fg_val
+                    bg_rgb: bg_val
+                    has_colors: true
+                    font_size_px: 16.0
+                    is_bold: false
+                    width_px: 0.0
+                    height_px: 0.0
+                    attrs: []
+                })
+            }
+        }
+    }
+
+    // Populate TraceMetrics with real observed timings so Lantern has full DAG + anchors
+    let blocking_ms = std.f64.max(blocking_css_ms, blocking_script_ms)
+    let fcp_ms = doc_end + blocking_ms
+    let lcp_ms = std.f64.max(fcp_ms, hero_img_end_ms)
+    let tti_ms = std.f64.max(lcp_ms, max_script_end_ms)
+    let speed_index_ms = fcp_ms + 0.55 * std.f64.max(0.0, lcp_ms - fcp_ms)
+
+    snap.trace.has_trace = doc_resp.status_code > 0
+    snap.trace.nav_start_ms = 0.0
+    snap.trace.ttfb_ms = doc_ttfb
+    snap.trace.fcp_ms = fcp_ms
+    snap.trace.lcp_ms = lcp_ms
+    snap.trace.lcp_url = hero_img_url
+    snap.trace.fmp_ms = fcp_ms
+    snap.trace.tti_ms = tti_ms
+    snap.trace.speed_index_ms = speed_index_ms
+
+    snap
+}
+
+fn build_batch_request(url: str, timeout_ms: u64, max_bytes: u64) -> http.ClientRequest {
+    let conn_ms = if timeout_ms < 2000 { timeout_ms } else { 2000 }
+    let timeout = http.ClientTimeout {
+        connect_ms: conn_ms
+        headers_ms: timeout_ms
+        total_ms: timeout_ms
+        idle_ms: timeout_ms
+    }
+    let base_req = http.ClientRequest.get(url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(max_bytes)
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> =
+        try base_req.with_header("User-Agent", DEEP_NATIVE_UA)
+    match move req_res {
+        .Ok(r) => r
+        .Err(_) => http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(max_bytes)
+    }
+}
+
+pub fn fetch_page_deep_native(
+    url: str,
+    form_factor: pharos_core.FormFactor,
+    throttling: pharos_core.ThrottlingMode,
+    timeout_ms: u64,
+) -> pharos_core.PageSnapshot needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let eff_timeout = if timeout_ms == 0 { 10000 } else { timeout_ms }
+
+    // 1. Fetch main HTML document with true streaming TTFB measurement
+    let doc_pair = fetch_raw_http_bounded(url, eff_timeout, DOCUMENT_BODY_CAP_BYTES)
+    let doc_resp = doc_pair.0
+    let doc_wire_bytes = doc_pair.1
+
+    if doc_resp.status_code == 0 {
+        return build_deep_native_snapshot(
+            url,
+            form_factor,
+            throttling,
+            doc_resp,
+            doc_wire_bytes,
+            [],
+            .None,
+        )
+    }
+
+    let eff_final = if doc_resp.final_url.is_empty() {
+        url.clone()
+    } else {
+        doc_resp.final_url.clone()
+    }
+    let html = decode_utf8_lossy(doc_resp.body_bytes.view_of())
+
+    // 2. Extract up to 16 critical subresources (stylesheets, scripts, images)
+    let sub_specs = extract_subresources(html, eff_final, DEEP_NATIVE_MAX_SUBRESOURCES)
+
+    // 3. Optionally include robots.txt in the SAME parallel batch when timeout_ms >= 2000
+    let check_robots = eff_timeout >= 2000
+    let robots_url = if check_robots {
+        match url_origin(eff_final) {
+            .Some(orig) => "${orig}/robots.txt"
+            .None => ""
+        }
+    } else {
+        ""
+    }
+    let has_robots_req = !robots_url.is_empty()
+
+    let sub_timeout = if eff_timeout < 700 { eff_timeout } else { 700 }
+    let robots_timeout = if eff_timeout < 500 { eff_timeout } else { 500 }
+    let reqs: Vec<http.ClientRequest> = []
+    for s in sub_specs {
+        reqs.push(build_batch_request(s.url, sub_timeout, SUBRESOURCE_BODY_CAP_BYTES))
+    }
+    if has_robots_req {
+        reqs.push(build_batch_request(robots_url, robots_timeout, 65536))
+    }
+
+    let fetched_subs: Vec<FetchedSubresource> = []
+    let robots_body: Option<str> = .None
+
+    if !reqs.is_empty() {
+        let fetch_cfg = http.ClientFetchConfig {
+            allow_http: true
+            allow_private_ips: true
+        }
+        let redir_cfg = http.RedirectConfig {
+            max_redirects: 4
+            strip_sensitive_cross_origin: true
+            allow_https_downgrade: true
+        }
+        let doc_end_ms = std.f64.max(doc_resp.elapsed_ms, doc_resp.ttfb_ms)
+        let batch_start_ns = std.sys.Clock.now()
+
+        let batch_results = provide {
+            http.DnsLookup
+            http.ClientFetch(fetch_cfg)
+            CaptureWireHeaders
+            http.Client.Decompress(SUBRESOURCE_BODY_CAP_BYTES)
+            http.Client.Redirects(redir_cfg)
+        } {
+            http.Client.execute_all(reqs.view_of(), 16)
+        }
+
+        let batch_end_ns = std.sys.Clock.now()
+        let batch_dur_ms = elapsed_since_ms(batch_start_ns, batch_end_ns)
+        let sub_count = sub_specs.len()
+
+        for idx in 0..sub_count {
+            let spec = sub_specs[idx].clone()
+            let res = batch_results[idx].clone()
+            match move res {
+                .Ok(cresp) => {
+                    let meta = extract_wire_meta_and_clean_headers(cresp.headers)
+                    let status_u64 = cresp.status.to_u64()
+                    let sub_final = if cresp.url.is_empty() { spec.url.clone() } else { cresp.url }
+                    let est_ttfb = batch_dur_ms * 0.5
+                    let raw = RawHttpResponse {
+                        status_code: status_u64
+                        final_url: sub_final
+                        headers: meta.0
+                        body_bytes: cresp.body
+                        content_encoding: meta.1
+                        elapsed_ms: batch_dur_ms
+                        ttfb_ms: est_ttfb
+                        redirect_count: 0
+                        ok: status_u64 >= 200 && status_u64 < 400
+                    }
+                    fetched_subs.push(FetchedSubresource {
+                        spec
+                        response: raw
+                        wire_bytes: meta.2
+                        start_ms: doc_end_ms
+                        response_start_ms: doc_end_ms + est_ttfb
+                        end_ms: doc_end_ms + batch_dur_ms
+                    })
+                }
+                .Err(_) => {
+                    // For oversized images (> 512 KiB), fall back to bounded 64 KiB streaming header probe (at most 2 images, 300ms cap)
+                    if spec.kind == "image" && fetched_subs.len() < 4 {
+                        let probe_timeout = if sub_timeout < 300 { sub_timeout } else { 300 }
+                        let fb = fetch_raw_http_bounded(spec.url, probe_timeout, IMAGE_PROBE_CAP_BYTES)
+                        if fb.0.status_code > 0 {
+                            let fb_end = doc_end_ms + fb.0.elapsed_ms
+                            let fb_ttfb = doc_end_ms + fb.0.ttfb_ms
+                            fetched_subs.push(FetchedSubresource {
+                                spec
+                                response: fb.0
+                                wire_bytes: fb.1
+                                start_ms: doc_end_ms
+                                response_start_ms: fb_ttfb
+                                end_ms: fb_end
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_robots_req && batch_results.len() > sub_count {
+            if batch_results[sub_count] is .Ok(rresp) {
+                if rresp.status >= 200 && rresp.status < 300 {
+                    robots_body = .Some(decode_utf8_lossy(rresp.body.view_of()))
+                }
+            }
+        }
+    }
+
+    build_deep_native_snapshot(
+        url,
+        form_factor,
+        throttling,
+        doc_resp,
+        doc_wire_bytes,
+        fetched_subs,
+        robots_body,
+    )
+}

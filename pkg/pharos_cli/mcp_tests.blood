@@ -1,0 +1,250 @@
+namespace pharos_cli
+
+fn sample_good_html() -> str {
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Pharos Test Page</title><meta name=\"description\" content=\"A fast accessible page.\"><link rel=\"canonical\" href=\"https://example.com/\"></head><body><main><h1>Hello Pharos</h1><p>Welcome to Pharos testing.</p><img src=\"hero.webp\" alt=\"Hero banner\" width=\"800\" height=\"400\"></main></body></html>"
+}
+
+fn sample_poor_html() -> str {
+    "<html><body><img src=\"a.png\"><a href=\"#\">click here</a></body></html>"
+}
+
+fn sample_trace_json() -> str {
+    r#"{"traceEvents":[{"ph":"R","name":"navigationStart","cat":"blink.user_timing","ts":1000000,"pid":1,"tid":1},{"ph":"I","name":"firstContentfulPaint","cat":"loading","ts":2200000,"pid":1,"tid":1},{"ph":"I","name":"largestContentfulPaint::Candidate","cat":"loading","ts":2800000,"pid":1,"tid":1,"args":{"data":{"size":50000}}},{"ph":"X","name":"RunTask","cat":"toplevel","ts":2300000,"dur":120000,"pid":1,"tid":1}]}"#
+}
+
+test "MCP initialize, notifications/initialized, and ping" {
+    provide { std.sys.Host } {
+        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#
+        let .Some(init_resp) = handle_mcp_request(init_req) else {
+            assert false
+            return
+        }
+        let cur = std.json.Cursor.new(std.bytes.of_str(init_resp))
+        let res = cur.field("result") catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            }
+        }
+        let proto = res.str_or("protocolVersion", "") catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            }
+        }
+        assert proto == "2024-11-05"
+        assert init_resp.contains("\"serverInfo\":{\"name\":\"pharos\",\"version\":\"0.1.0\"}")
+        assert init_resp.contains("\"capabilities\":{\"tools\":{}}")
+
+        // Notification must return .None
+        let notif = handle_mcp_request(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        assert notif.is_none()
+
+        // Blank line returns .None
+        let blank = handle_mcp_request("   \t  ")
+        assert blank.is_none()
+
+        // Ping returns empty object result
+        let .Some(ping_resp) = handle_mcp_request(r#"{"jsonrpc":"2.0","id":"p-1","method":"ping"}"#) else {
+            assert false
+            return
+        }
+        assert ping_resp.contains("\"id\":\"p-1\"")
+        assert ping_resp.contains("\"result\":{}")
+    }
+}
+
+test "MCP tools/list exposes all 4 Pharos tools with JSON schemas" {
+    provide { std.sys.Host } {
+        let .Some(resp) = handle_mcp_request(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#) else {
+            assert false
+            return
+        }
+        assert resp.contains("\"pharos_audit_html\"")
+        assert resp.contains("\"pharos_analyze_trace\"")
+        assert resp.contains("\"pharos_crawl_static\"")
+        assert resp.contains("\"pharos_compare_reports\"")
+        assert resp.contains("\"inputSchema\"")
+        assert resp.contains("\"baseline_lhr_json\"")
+        assert resp.contains("\"trace_json\"")
+        assert resp.contains("\"max_pages\"")
+    }
+}
+
+test "MCP tools/call pharos_audit_html returns LHR JSON and summary" {
+    provide { std.sys.Host } {
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"pharos_audit_html\",\"arguments\":{\"html\":${std.json.encode(sample_good_html())},\"url\":\"https://example.com\",\"form_factor\":\"desktop\"}}}"
+        let .Some(resp) = handle_mcp_request(req) else {
+            assert false
+            return
+        }
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp))
+        let result = cur.field("result") catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            }
+        }
+        let is_err = result.bool_or("isError", true) catch {
+            std.json.Bad { .. } => true
+        }
+        assert !is_err
+        let content = result.field("content") catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            }
+        }
+        let first = content.index(0) catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            }
+        }
+        let text = first.str_or("text", "") catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            }
+        }
+        assert text.contains("\"lighthouseVersion\"")
+        assert text.contains("\"summary\"")
+        assert text.contains("https://example.com")
+    }
+}
+
+test "MCP tools/call pharos_analyze_trace returns valid LHR JSON" {
+    provide { std.sys.Host } {
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"pharos_analyze_trace\",\"arguments\":{\"trace_json\":${std.json.encode(sample_trace_json())},\"url\":\"https://trace.example\"}}}"
+        let .Some(resp) = handle_mcp_request(req) else {
+            assert false
+            return
+        }
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp))
+        let result = cur.field("result") catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            }
+        }
+        let is_err = result.bool_or("isError", true) catch {
+            std.json.Bad { .. } => true
+        }
+        assert !is_err
+        let text = try {
+            result.field("content")?.index(0)?.str_or("text", "")?
+        } catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            }
+        }
+        // Verify returned text is directly parseable as LHR JSON
+        let parsed = pharos_core.parse_lhr_summary(text) catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            }
+        }
+        assert parsed.requested_url == "https://trace.example"
+        assert !parsed.categories.is_empty()
+    }
+}
+
+test "MCP tools/call pharos_compare_reports returns Markdown regression diff" {
+    provide { std.sys.Host } {
+        let cfg = pharos_core.default_config()
+        let base_r = pharos_core.audit_html_static(sample_good_html(), "https://example.com", cfg)
+        let curr_r = pharos_core.audit_html_static(sample_poor_html(), "https://example.com", cfg)
+        let base_lhr = pharos_core.encode_lhr_json(base_r)
+        let curr_lhr = pharos_core.encode_lhr_json(curr_r)
+
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"pharos_compare_reports\",\"arguments\":{\"baseline_lhr_json\":${std.json.encode(base_lhr)},\"current_lhr_json\":${std.json.encode(curr_lhr)}}}}"
+        let .Some(resp) = handle_mcp_request(req) else {
+            assert false
+            return
+        }
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp))
+        let result = cur.field("result") catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            }
+        }
+        let is_err = result.bool_or("isError", true) catch {
+            std.json.Bad { .. } => true
+        }
+        assert !is_err
+        let text = try {
+            result.field("content")?.index(0)?.str_or("text", "")?
+        } catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            }
+        }
+        assert text.contains("Pharos Performance & Quality Diff")
+        assert text.contains("Top Regressions")
+    }
+}
+
+test "MCP error handling: unknown method, bad args, invalid JSON, and bad crawl URL" {
+    provide { std.sys.Host } {
+        // Unknown method -> -32601
+        let .Some(r1) = handle_mcp_request(r#"{"jsonrpc":"2.0","id":10,"method":"no/such/method"}"#) else {
+            assert false
+            return
+        }
+        assert r1.contains("-32601")
+
+        // Parse error -> -32700
+        let .Some(r2) = handle_mcp_request("{not valid json") else {
+            assert false
+            return
+        }
+        assert r2.contains("-32700")
+
+        // Missing required args -> isError: true
+        let .Some(r3) = handle_mcp_request(r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"pharos_audit_html","arguments":{"html":"<p>hi</p>"}}}"#) else {
+            assert false
+            return
+        }
+        assert r3.contains("\"isError\":true")
+
+        // Bad crawl URL -> isError: true without hitting network
+        let .Some(r4) = handle_mcp_request(r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"pharos_crawl_static","arguments":{"url":"ftp://invalid.test"}}}"#) else {
+            assert false
+            return
+        }
+        assert r4.contains("\"isError\":true")
+
+        // Unknown tool -> isError: true
+        let .Some(r5) = handle_mcp_request(r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"nonexistent_tool","arguments":{}}}"#) else {
+            assert false
+            return
+        }
+        assert r5.contains("\"isError\":true")
+    }
+}
+
+test "run_mcp_stdio processes multi-line JSON-RPC stream via Stdio.Capture" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+            std.sys.Stdio.Capture.feed_text(input)
+            let code = run_mcp_stdio()
+            assert code == 0
+            let out = std.sys.Stdio.Capture.stdout_text() catch {
+                std.Malformed { .. } => {
+                    assert false
+                    return
+                }
+            }
+            let lines = out.trim().split("\n")
+            assert lines.len() == 2
+            assert lines[0].contains("\"protocolVersion\":\"2024-11-05\"")
+            assert lines[1].contains("\"id\":2")
+            assert lines[1].contains("\"result\":{}")
+        }
+    }
+}

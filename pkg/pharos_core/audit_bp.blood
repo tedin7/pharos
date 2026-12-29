@@ -1,0 +1,729 @@
+namespace pharos_core
+
+// 22 Best Practices audits (Lighthouse v12/13):
+// Trust & Security (9) + Browser Health & Errors (7) + Media & UX (6).
+
+priv fn csp_directive_value(csp_lower: str, directive: str) -> Option<str> {
+    let parts = csp_lower.split(";")
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i].trim()
+        if p == directive {
+            return .Some("")
+        }
+        let pref = "$directive "
+        if p.starts_with(pref) {
+            return .Some(slice_str(p, pref.len(), p.len()).trim())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_hsts_max_age(hsts_raw: str) -> Option<u64> {
+    let low = ascii_lower(hsts_raw)
+    let parts = low.split(";")
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i].trim()
+        if p.starts_with("max-age=") {
+            let rest = slice_str(p, 8, p.len()).trim()
+            return parse_u64_prefix(rest)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_loopback_origin(url: str) -> bool {
+    let low = ascii_lower(url)
+    low.starts_with("http://localhost") ||
+    low.starts_with("http://127.0.0.1") ||
+    low.starts_with("http://[::1]")
+}
+
+// =========================================================================
+// Main entry: 22 Best Practices Audits
+// =========================================================================
+
+pub fn run_bp_audits(snap: PageSnapshot) -> Vec<AuditResult> {
+    let results: Vec<AuditResult> = []
+    let dom = snap.dom
+    let csp_opt = find_header_ci(snap.headers, "content-security-policy")
+    let csp_low = ascii_lower(csp_opt ?? "")
+    let secure_origin = snap.is_https || is_loopback_origin(snap.final_url) || is_loopback_origin(snap.url)
+
+    // --- GROUP 1: Trust & Security (9 audits) ---
+
+    // 1. is-on-https (weight 5)
+    {
+        let findings: Vec<AuditFinding> = []
+        if !secure_origin {
+            findings.push(AuditFinding {
+                label: snap.final_url.clone()
+                detail: "Page is served over insecure HTTP"
+                value: "http"
+            })
+        }
+        let i: u64 = 0
+        while i < snap.mixed_content_urls.len() {
+            findings.push(AuditFinding {
+                label: snap.mixed_content_urls[i].clone()
+                detail: "Insecure HTTP subresource loaded on HTTPS page (mixed content)"
+                value: "mixed-content"
+            })
+            i += 1
+        }
+        let passed = findings.is_empty()
+        let dv = if passed {
+            ""
+        } else if !secure_origin {
+            "Not served over HTTPS"
+        } else {
+            "${snap.mixed_content_urls.len()} insecure request(s)"
+        }
+        results.push(make_binary_audit(
+            "is-on-https",
+            "Uses HTTPS",
+            "All sites should be protected with HTTPS, even ones that don't handle sensitive data.",
+            .BestPractices,
+            5,
+            passed,
+            dv,
+            findings,
+        ))
+    }
+
+    // 2. redirects-http (weight 0 — NotApplicable in Lighthouse v13 on HTTPS pages)
+    {
+        let passed = snap.redirects_http_to_https || is_loopback_origin(snap.url) || is_loopback_origin(snap.final_url)
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: snap.url.clone()
+                detail: "HTTP traffic does not redirect to HTTPS"
+                value: "no redirect"
+            })
+        }
+        results.push(make_binary_audit(
+            "redirects-http",
+            "Redirects HTTP traffic to HTTPS",
+            "Make sure that you redirect all HTTP traffic to HTTPS in order to enable secure web features for all your users.",
+            .BestPractices,
+            0,
+            passed,
+            if passed { "" } else { "Does not redirect HTTP to HTTPS" },
+            findings,
+        ))
+    }
+
+    // 3. csp-xss (weight 0, Binary diagnostic matching LH v12 Trust & Safety)
+    {
+        let findings: Vec<AuditFinding> = []
+        if csp_low.trim().is_empty() {
+            findings.push(AuditFinding {
+                label: "Content-Security-Policy"
+                detail: "No Content-Security-Policy header found"
+                value: "missing"
+            })
+        } else {
+            let script_src = csp_directive_value(csp_low, "script-src")
+            let default_src = csp_directive_value(csp_low, "default-src")
+            let eff_src: Option<str> = if script_src is .Some(sv) {
+                .Some(sv)
+            } else {
+                default_src
+            }
+            if eff_src is .Some(src_val) {
+                let has_strict_nonce = src_val.contains("'strict-dynamic'") || src_val.contains("'nonce-") || src_val.contains("'sha256-")
+                if src_val.contains("'unsafe-inline'") && !has_strict_nonce {
+                    findings.push(AuditFinding {
+                        label: "script-src"
+                        detail: "CSP allows 'unsafe-inline' scripts without strict-dynamic/nonce"
+                        value: "'unsafe-inline'"
+                    })
+                }
+                if src_val.contains("'unsafe-eval'") {
+                    findings.push(AuditFinding {
+                        label: "script-src"
+                        detail: "CSP allows 'unsafe-eval'"
+                        value: "'unsafe-eval'"
+                    })
+                }
+                if (src_val == "*" || src_val.contains(" * ") || src_val.ends_with(" *") || src_val.starts_with("* ")) && !has_strict_nonce {
+                    findings.push(AuditFinding {
+                        label: "script-src"
+                        detail: "CSP uses wildcard (*) for script sources"
+                        value: "*"
+                    })
+                }
+            } else {
+                findings.push(AuditFinding {
+                    label: "Content-Security-Policy"
+                    detail: "CSP defines neither script-src nor default-src"
+                    value: "missing script-src"
+                })
+            }
+        }
+        let passed = findings.is_empty()
+        results.push(make_binary_audit(
+            "csp-xss",
+            "Ensure CSP is effective against XSS attacks",
+            "A strong Content Security Policy (CSP) significantly reduces the risk of cross-site scripting (XSS) attacks.",
+            .BestPractices,
+            0,
+            passed,
+            if passed { "Effective CSP" } else { "${findings.len()} CSP severity finding(s)" },
+            findings,
+        ))
+    }
+
+    // 4. hsts (weight 0, Binary diagnostic)
+    {
+        let findings: Vec<AuditFinding> = []
+        let hsts_opt = find_header_ci(snap.headers, "strict-transport-security")
+        if hsts_opt is .Some(hv) {
+            let max_age_opt = parse_hsts_max_age(hv)
+            if max_age_opt is .Some(ma) {
+                if ma < 31536000 {
+                    findings.push(AuditFinding {
+                        label: "Strict-Transport-Security"
+                        detail: "HSTS max-age is less than 1 year (31536000 seconds)"
+                        value: "max-age=$ma"
+                    })
+                }
+            } else {
+                findings.push(AuditFinding {
+                    label: "Strict-Transport-Security"
+                    detail: "HSTS header missing valid max-age directive"
+                    value: hv
+                })
+            }
+        } else {
+            findings.push(AuditFinding {
+                label: "Strict-Transport-Security"
+                detail: "No Strict-Transport-Security (HSTS) header found"
+                value: "missing"
+            })
+        }
+        let passed = findings.is_empty()
+        results.push(make_binary_audit(
+            "hsts",
+            "Use a strong HSTS policy",
+            "Deploy a strong HSTS policy to minimize the risk of downgrade attacks.",
+            .BestPractices,
+            0,
+            passed,
+            if passed { "" } else { "Missing or weak HSTS" },
+            findings,
+        ))
+    }
+
+    // 5. coop (weight 0, Binary diagnostic)
+    {
+        let coop_val = ascii_lower((find_header_ci(snap.headers, "cross-origin-opener-policy") ?? "").trim())
+        let passed = coop_val == "same-origin" || coop_val == "same-origin-allow-popups"
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "Cross-Origin-Opener-Policy"
+                detail: "No proper COOP header found (expected same-origin)"
+                value: if coop_val.is_empty() { "missing" } else { coop_val }
+            })
+        }
+        results.push(make_binary_audit(
+            "coop",
+            "Ensure proper origin isolation with COOP",
+            "The Cross-Origin-Opener-Policy (COOP) can be used to isolate the top-level window from other documents such as pop-ups.",
+            .BestPractices,
+            0,
+            passed,
+            if passed { "" } else { "Missing COOP header" },
+            findings,
+        ))
+    }
+
+    // 6. xfo-or-frame-ancestors (weight 0, Binary diagnostic)
+    {
+        let xfo_val = ascii_lower((find_header_ci(snap.headers, "x-frame-options") ?? "").trim())
+        let has_xfo = xfo_val == "deny" || xfo_val == "sameorigin"
+        let has_fa = csp_directive_value(csp_low, "frame-ancestors").is_some()
+        let passed = has_xfo || has_fa
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "X-Frame-Options / CSP frame-ancestors"
+                detail: "Neither X-Frame-Options nor CSP frame-ancestors is configured"
+                value: "missing"
+            })
+        }
+        results.push(make_binary_audit(
+            "xfo-or-frame-ancestors",
+            "Mitigate clickjacking with XFO or CSP",
+            "The frame-ancestors CSP directive or X-Frame-Options header prevents clickjacking attacks by controlling framing.",
+            .BestPractices,
+            0,
+            passed,
+            if passed { "" } else { "No clickjacking protection" },
+            findings,
+        ))
+    }
+
+    // 7. trusted-types (weight 0, Binary diagnostic)
+    {
+        let has_tt = csp_directive_value(csp_low, "require-trusted-types-for").is_some()
+        let findings: Vec<AuditFinding> = []
+        if !has_tt {
+            findings.push(AuditFinding {
+                label: "Content-Security-Policy"
+                detail: "CSP does not enforce require-trusted-types-for 'script'"
+                value: "missing"
+            })
+        }
+        results.push(make_binary_audit(
+            "trusted-types",
+            "Mitigate DOM XSS with Trusted Types",
+            "The require-trusted-types-for directive in CSP helps prevent DOM-based cross-site scripting.",
+            .BestPractices,
+            0,
+            has_tt,
+            if has_tt { "" } else { "No Trusted Types policy" },
+            findings,
+        ))
+    }
+
+    // 8. no-vulnerable-libraries (weight 0 in Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let i: u64 = 0
+        while i < snap.vulnerable_libraries.len() {
+            findings.push(AuditFinding {
+                label: snap.vulnerable_libraries[i].clone()
+                detail: "Known vulnerable front-end JavaScript library detected"
+                value: "vulnerable"
+            })
+            i += 1
+        }
+        let passed = findings.is_empty()
+        let dv = if passed { "" } else { "${findings.len()} vulnerable library(ies)" }
+        results.push(make_binary_audit(
+            "no-vulnerable-libraries",
+            "Avoids front-end JavaScript libraries with known security vulnerabilities",
+            "Some third-party scripts may contain known security vulnerabilities that are easily identified and exploited by attackers.",
+            .BestPractices,
+            0,
+            passed,
+            dv,
+            findings,
+        ))
+    }
+
+    // 9. geolocation-on-start (weight 1)
+    {
+        let passed = !snap.geolocation_on_start
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "navigator.geolocation"
+                detail: "Page requested geolocation permission on load"
+                value: "requested on load"
+            })
+        }
+        results.push(make_binary_audit(
+            "geolocation-on-start",
+            "Avoids requesting the geolocation permission on page load",
+            "Users are mistrustful of or confused by sites that request their location without context.",
+            .BestPractices,
+            1,
+            passed,
+            if passed { "" } else { "Requested on load" },
+            findings,
+        ))
+    }
+
+    // --- GROUP 2: Browser Health & Errors (7 audits) ---
+
+    // 10. errors-in-console (weight 1)
+    {
+        let findings: Vec<AuditFinding> = []
+        let i: u64 = 0
+        while i < snap.console_issues.len() {
+            let issue = snap.console_issues[i]
+            if ascii_lower(issue.level.trim()) == "error" {
+                findings.push(AuditFinding {
+                    label: if !issue.url.is_empty() { issue.url.clone() } else { issue.source.clone() }
+                    detail: issue.text.clone()
+                    value: "error"
+                })
+            }
+            i += 1
+        }
+        let passed = findings.is_empty()
+        let dv = if passed { "" } else { "${findings.len()} console error(s)" }
+        results.push(make_binary_audit(
+            "errors-in-console",
+            "No browser errors logged to the console",
+            "Errors logged to the console indicate unresolved problems. They can come from network request failures and other browser concerns.",
+            .BestPractices,
+            1,
+            passed,
+            dv,
+            findings,
+        ))
+    }
+
+    // 11. inspector-issues (weight 1)
+    {
+        let findings: Vec<AuditFinding> = []
+        let i: u64 = 0
+        while i < snap.inspector_issues.len() {
+            findings.push(AuditFinding {
+                label: "DevTools Issue"
+                detail: snap.inspector_issues[i].clone()
+                value: "issue"
+            })
+            i += 1
+        }
+        let passed = findings.is_empty()
+        let dv = if passed { "" } else { "${findings.len()} issue(s)" }
+        results.push(make_binary_audit(
+            "inspector-issues",
+            "No issues in the Issues panel in Chrome DevTools",
+            "Issues logged to the Issues panel in Chrome DevTools indicate unresolved problems.",
+            .BestPractices,
+            1,
+            passed,
+            dv,
+            findings,
+        ))
+    }
+
+    // 12. deprecations (weight 5 in Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let i: u64 = 0
+        while i < snap.deprecations.len() {
+            findings.push(AuditFinding {
+                label: "Deprecated API"
+                detail: snap.deprecations[i].clone()
+                value: "deprecated"
+            })
+            i += 1
+        }
+        let passed = findings.is_empty()
+        let dv = if passed { "" } else { "${findings.len()} deprecation warning(s)" }
+        results.push(make_binary_audit(
+            "deprecations",
+            "Avoids deprecated APIs",
+            "Deprecated APIs will eventually be removed from the browser.",
+            .BestPractices,
+            5,
+            passed,
+            dv,
+            findings,
+        ))
+    }
+
+    // 13. doctype (weight 1)
+    {
+        let passed = dom.has_doctype
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "document"
+                detail: "Page lacks the HTML doctype, triggering Quirks Mode"
+                value: "missing doctype"
+            })
+        }
+        results.push(make_binary_audit(
+            "doctype",
+            "Page has the HTML doctype",
+            "Specifying a doctype prevents the browser from switching to quirks-mode.",
+            .BestPractices,
+            1,
+            passed,
+            if passed { "" } else { "Missing <!DOCTYPE html>" },
+            findings,
+        ))
+    }
+
+    // 14. charset (weight 1)
+    {
+        let has_meta_cs = !dom.charset.trim().is_empty()
+        let ct = ascii_lower(find_header_ci(snap.headers, "content-type") ?? "")
+        let has_hdr_cs = ct.contains("charset=")
+        let passed = has_meta_cs || has_hdr_cs
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "<meta charset>"
+                detail: "No character encoding declared in HTML or Content-Type header"
+                value: "missing charset"
+            })
+        }
+        results.push(make_binary_audit(
+            "charset",
+            "Properly defines charset",
+            "A character encoding declaration is required. It can be done with a <meta> tag in the first 1024 bytes of the HTML or in the Content-Type HTTP response header.",
+            .BestPractices,
+            1,
+            passed,
+            if passed { "" } else { "Missing charset" },
+            findings,
+        ))
+    }
+
+    // 15. valid-source-maps (weight 0, Binary diagnostic)
+    {
+        let passed = snap.has_valid_source_maps
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "Source Maps"
+                detail: "Missing or invalid JavaScript source maps"
+                value: "invalid"
+            })
+        }
+        results.push(make_binary_audit(
+            "valid-source-maps",
+            "Valid source maps",
+            "Source maps translate minified code to the original source code.",
+            .BestPractices,
+            0,
+            passed,
+            if passed { "" } else { "Missing/invalid source maps" },
+            findings,
+        ))
+    }
+
+    // 16. paste-preventing-inputs (weight 3 in Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let i: u64 = 0
+        while i < dom.form_controls.len() {
+            let fc = dom.form_controls[i]
+            if fc.prevents_paste {
+                let lbl = if !fc.id.is_empty() {
+                    "<${fc.tag}#${fc.id}>"
+                } else if !fc.name.is_empty() {
+                    "<${fc.tag} name=\"${fc.name}\">"
+                } else {
+                    "<${fc.tag}>"
+                }
+                findings.push(AuditFinding {
+                    label: lbl
+                    detail: "Input prevents users from pasting text"
+                    value: "onpaste blocked"
+                })
+            }
+            i += 1
+        }
+        let passed = findings.is_empty()
+        let dv = if passed { "" } else { "${findings.len()} paste-blocking input(s)" }
+        results.push(make_binary_audit(
+            "paste-preventing-inputs",
+            "Allows users to paste into input fields",
+            "Preventing input pasting is a bad practice for the UX, and weakens security by blocking password managers.",
+            .BestPractices,
+            3,
+            passed,
+            dv,
+            findings,
+        ))
+    }
+
+    // --- GROUP 3: Media & UX (6 audits) ---
+
+    // 17. unsized-images (weight 1)
+    {
+        if dom.images.is_empty() {
+            results.push(make_na_audit(
+                "unsized-images",
+                "Image elements have explicit width and height",
+                "Set an explicit width and height on image elements to reduce layout shifts and improve CLS.",
+                .BestPractices,
+                0,
+            ))
+        } else {
+            let findings: Vec<AuditFinding> = []
+            let i: u64 = 0
+            while i < dom.images.len() {
+                let img = dom.images[i]
+                if !img.has_width || !img.has_height {
+                    findings.push(AuditFinding {
+                        label: img.src.clone()
+                        detail: "Image element missing explicit width or height attributes"
+                        value: "missing dimensions"
+                    })
+                }
+                i += 1
+            }
+            let passed = findings.is_empty()
+            let dv = if passed { "" } else { "${findings.len()} unsized image(s)" }
+            results.push(make_binary_audit(
+                "unsized-images",
+                "Image elements have explicit width and height",
+                "Set an explicit width and height on image elements to reduce layout shifts and improve CLS.",
+                .BestPractices,
+                0,
+                passed,
+                dv,
+                findings,
+            ))
+        }
+    }
+
+    // 18. image-aspect-ratio (weight 1 — binary pass when 0 images; skips SVGs & 1x1 spacers like Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let i: u64 = 0
+        while i < dom.images.len() {
+            let img = dom.images[i]
+            let is_svg = ascii_lower(img.format) == "svg" || ascii_lower(img.src).contains(".svg")
+            if !is_svg && img.natural_width > 20 && img.natural_height > 20 && img.displayed_width > 0 && img.displayed_height > 0 {
+                let nat_r = img.natural_width.to_f64() / img.natural_height.to_f64()
+                let disp_r = img.displayed_width.to_f64() / img.displayed_height.to_f64()
+                let rel_diff = std.f64.abs(nat_r - disp_r) / nat_r
+                let exp_h = img.displayed_width.to_f64() / nat_r
+                let exp_w = img.displayed_height.to_f64() * nat_r
+                let px_err = std.f64.max(
+                    std.f64.abs(img.displayed_height.to_f64() - exp_h),
+                    std.f64.abs(img.displayed_width.to_f64() - exp_w),
+                )
+                if rel_diff > 0.05 && px_err > 2.0 {
+                    findings.push(AuditFinding {
+                        label: img.src.clone()
+                        detail: "Displayed aspect ratio (${img.displayed_width}x${img.displayed_height}) differs from natural (${img.natural_width}x${img.natural_height})"
+                        value: "distorted"
+                    })
+                }
+            }
+            i += 1
+        }
+        let passed = findings.is_empty()
+        let dv = if passed { "" } else { "${findings.len()} distorted image(s)" }
+        results.push(make_binary_audit(
+            "image-aspect-ratio",
+            "Displays images with correct aspect ratio",
+            "Image display dimensions should match natural aspect ratio.",
+            .BestPractices,
+            1,
+            passed,
+            dv,
+            findings,
+        ))
+    }
+
+    // 19. image-size-responsive (weight 1 — binary pass when 0 images; skips SVGs & minor upscales like Lighthouse v13)
+    {
+        let findings: Vec<AuditFinding> = []
+        let i: u64 = 0
+        while i < dom.images.len() {
+            let img = dom.images[i]
+            let is_svg = ascii_lower(img.format) == "svg" || ascii_lower(img.src).contains(".svg")
+            if !is_svg && img.natural_width > 20 && img.natural_height > 20 && img.displayed_width > 0 && img.displayed_height > 0 {
+                let nat_w = img.natural_width.to_f64()
+                let nat_h = img.natural_height.to_f64()
+                let disp_w = img.displayed_width.to_f64()
+                let disp_h = img.displayed_height.to_f64()
+                let low_w = disp_w > nat_w * 1.5 && (disp_w - nat_w) > 60.0
+                let low_h = disp_h > nat_h * 1.5 && (disp_h - nat_h) > 60.0
+                if low_w || low_h {
+                    findings.push(AuditFinding {
+                        label: img.src.clone()
+                        detail: "Image natural size (${img.natural_width}x${img.natural_height}) is smaller than displayed size (${img.displayed_width}x${img.displayed_height})"
+                        value: "low resolution"
+                    })
+                }
+            }
+            i += 1
+        }
+        let passed = findings.is_empty()
+        let dv = if passed { "" } else { "${findings.len()} low-resolution image(s)" }
+        results.push(make_binary_audit(
+            "image-size-responsive",
+            "Serves images with appropriate resolution",
+            "Image natural dimensions should be proportional to the display size and the pixel ratio to maximize image clarity.",
+            .BestPractices,
+            1,
+            passed,
+            dv,
+            findings,
+        ))
+    }
+
+    // 20. notification-on-start (weight 1)
+    {
+        let passed = !snap.notification_on_start
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "Notification.requestPermission"
+                detail: "Page requested notification permission on load"
+                value: "requested on load"
+            })
+        }
+        results.push(make_binary_audit(
+            "notification-on-start",
+            "Avoids requesting the notification permission on page load",
+            "Users are mistrustful of or confused by sites that request to send notifications without context.",
+            .BestPractices,
+            1,
+            passed,
+            if passed { "" } else { "Requested on load" },
+            findings,
+        ))
+    }
+
+    // 21. third-party-cookies (weight 1)
+    {
+        let passed = snap.third_party_cookies == 0
+        let findings: Vec<AuditFinding> = []
+        if !passed {
+            findings.push(AuditFinding {
+                label: "Cookies"
+                detail: "Third-party cookies detected"
+                value: "${snap.third_party_cookies} cookie(s)"
+            })
+        }
+        results.push(make_binary_audit(
+            "third-party-cookies",
+            "Avoids third-party cookies",
+            "Third-party cookies may be blocked in some contexts.",
+            .BestPractices,
+            5,
+            passed,
+            if passed { "" } else { "${snap.third_party_cookies} third-party cookie(s)" },
+            findings,
+        ))
+    }
+
+    // 22. js-libraries (weight 0, Informative)
+    {
+        let findings: Vec<AuditFinding> = []
+        let i: u64 = 0
+        while i < snap.js_libraries.len() {
+            findings.push(AuditFinding {
+                label: snap.js_libraries[i].clone()
+                detail: "Detected JavaScript library"
+                value: "detected"
+            })
+            i += 1
+        }
+        let dv = if findings.is_empty() {
+            "No JS libraries detected"
+        } else {
+            "${findings.len()} library(ies) detected"
+        }
+        results.push(make_informative_audit(
+            "js-libraries",
+            "Detected JavaScript libraries",
+            "All front-end JavaScript libraries detected on the page.",
+            .BestPractices,
+            dv,
+            findings,
+        ))
+    }
+
+    results
+}

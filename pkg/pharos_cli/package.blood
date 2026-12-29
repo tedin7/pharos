@@ -1,0 +1,10 @@
+Package {
+    name: "pharos_cli"
+    version: "0.1.0"
+    entry: "pharos_cli.main"
+    deps: [
+        Dep { name: "pharos_core" }
+        Dep { name: "pharos_crawl", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pharos_cdp", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+    ]
+}

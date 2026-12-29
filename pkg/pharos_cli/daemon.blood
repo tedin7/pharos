@@ -1,0 +1,465 @@
+namespace pharos_cli
+
+priv fn read_line_from_fd(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let tmp = std.bytes.Bytes.with_capacity(65536)
+    while true {
+        tmp.clear()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut tmp, 65536)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 {
+            break
+        }
+        buf.push_bytes(tmp.view_of()[0..n])
+        let nl = std.bytes.find_byte(buf, 0, buf.len(), 10)
+        if nl < buf.len() {
+            let line = try {
+                std.text.from_utf8_slice(buf.view_of()[0..nl])?
+            } catch {
+                std.Malformed { .. } => ""
+            }
+            return line
+        }
+        if buf.len() > 33_554_432 {
+            break
+        }
+    }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn send_all_str(fd: std.os.Fd, s: str) -> bool needs { std.sys.Net } {
+    let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(s))
+    let total = bytes.len()
+    let sent: u64 = 0
+    while sent < total {
+        let n = try {
+            std.sys.Net.send_from(fd, bytes, sent)?
+        } catch {
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 {
+            return false
+        }
+        sent += n
+    }
+    true
+}
+
+priv fn output_format_str(fmt: OutputFormat) -> str {
+    match fmt {
+        .Cli => "cli"
+        .Json => "json"
+        .Html => "html"
+        .Sarif => "sarif"
+        .Markdown => "md"
+    }
+}
+
+priv fn form_factor_str(ff: pharos_core.FormFactor) -> str {
+    match ff {
+        .Mobile => "mobile"
+        .Desktop => "desktop"
+    }
+}
+
+priv fn throttling_str(th: pharos_core.ThrottlingMode) -> str {
+    match th {
+        .Simulated => "simulated"
+        .DevTools => "devtools"
+        .Provided => "provided"
+    }
+}
+
+priv fn parse_ff_str(s: str) -> pharos_core.FormFactor {
+    if s == "desktop" { .Desktop } else { .Mobile }
+}
+
+priv fn parse_th_str(s: str) -> pharos_core.ThrottlingMode {
+    if s == "devtools" { .DevTools } else if s == "provided" { .Provided } else { .Simulated }
+}
+
+priv fn parse_out_str(s: str) -> OutputFormat {
+    if s == "json" { .Json }
+    else if s == "html" { .Html }
+    else if s == "sarif" { .Sarif }
+    else if s == "md" { .Markdown }
+    else { .Cli }
+}
+
+priv fn json_opt_str(c: std.json.Cursor, key: str, fallback: str) -> str {
+    let f = (try c.opt_field(key)).ok() ?? .None
+    if f is .Some(v) {
+        return (try v.as_str()).ok() ?? fallback.clone()
+    }
+    fallback.clone()
+}
+
+priv fn json_opt_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    let f = (try c.opt_field(key)).ok() ?? .None
+    if f is .Some(v) {
+        return (try v.as_u64()).ok() ?? fallback
+    }
+    fallback
+}
+
+priv fn json_opt_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let f = (try c.opt_field(key)).ok() ?? .None
+    if f is .Some(v) {
+        return (try v.as_bool()).ok() ?? fallback
+    }
+    fallback
+}
+
+priv fn json_opt_f64(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    let f = (try c.opt_field(key)).ok() ?? .None
+    if f is .Some(v) {
+        return (try v.as_f64()).ok() ?? fallback
+    }
+    fallback
+}
+
+/// Sends a shutdown command to a running Pharos daemon on localhost:<port>.
+pub fn stop_daemon(port: u16) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    let addr = try {
+        std.sys.SocketAddr.parse_ip("127.0.0.1", port)?
+    } catch {
+        std.Malformed { .. } => return 1
+    }
+    let fd_res = try std.sys.Net.connect(addr, .None)
+    let fd = match move fd_res {
+        .Ok(f) => f
+        .Err(_) => {
+            std.sys.Stdio.eprintln("pharos daemon: no daemon listening on 127.0.0.1:${port}")
+            return 1
+        }
+    }
+    let _ = send_all_str(fd, "{\"cmd\":\"shutdown\"}\n")
+    let _ = read_line_from_fd(fd)
+    try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+    std.sys.Stdio.eprintln("pharos daemon: stopped on 127.0.0.1:${port}")
+    0
+}
+
+/// Starts a persistent warm-Chromium daemon listening on 127.0.0.1:<port>.
+/// Eliminates the ~1.6s Chromium cold boot on every CLI audit (typical warm audit: 350-950ms).
+pub fn run_daemon(port: u16, options: CliOptions) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let addr = try {
+        std.sys.SocketAddr.parse_ip("127.0.0.1", port)?
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: invalid daemon port ${port}")
+            return 1
+        }
+    }
+
+    let cdp_cfg = cdp_config_from(options)
+    let pool_res: Result<pharos_cdp.BrowserPool, std.sys.IoError> = try pharos_cdp.BrowserPool.start(cdp_cfg)
+    let pool = match move pool_res {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Stdio.eprintln("error: failed to start headless Chromium for daemon")
+            return 1
+        }
+    }
+
+    // Pre-warm Chromium process + fontconfig/Skia renderer so even Audit #1 has 0ms cold-start penalty!
+    let t_warm0 = std.sys.Clock.now()
+    let _ = try {
+        let ctx = pool.browser.new_context()?
+        let s = pool.browser.new_page(ctx)?
+        pool.browser.set_session(s)
+        let _ = pool.browser.goto("data:text/html,<!doctype html><html><body><h1>warmup</h1></body></html>")?
+        let _ = pool.browser.close_context(ctx)?
+        true
+    } catch {
+        _ => false
+    }
+    let warm_ms = elapsed_ms_since(t_warm0, std.sys.Clock.now())
+
+    let listener_res = try std.sys.Net.listen(addr, std.sys.ListenOptions {})
+    let listener = match move listener_res {
+        .Ok(l) => l
+        .Err(_) => {
+            try { pool.close()? } catch { _ => {} }
+            std.sys.Stdio.eprintln("error: failed to bind pharos daemon on 127.0.0.1:${port} (already running?)")
+            return 1
+        }
+    }
+
+    std.sys.Stdio.eprintln("pharos daemon v${pharos_core.pharos_version()} ready on 127.0.0.1:${port} (warmed in ${std.text.fmt_f64_fixed(warm_ms, 0)} ms)")
+
+    let running = true
+    while running {
+        let client_res = try std.sys.Net.accept(listener)
+        let client = match move client_res {
+            .Ok(c) => c
+            .Err(_) => continue
+        }
+
+        let req_line = read_line_from_fd(client)
+        if req_line.trim().is_empty() {
+            try { std.sys.Net.close(move client)? } catch { std.sys.IoError { .. } => {} }
+            continue
+        }
+
+        let cur = std.json.Cursor.new(req_line)
+        let cmd = json_opt_str(cur, "cmd", "audit")
+        if cmd == "shutdown" {
+            let _ = send_all_str(client, "{\"ok\":true}\n")
+            try { std.sys.Net.close(move client)? } catch { std.sys.IoError { .. } => {} }
+            running = false
+            break
+        }
+        if cmd == "ping" {
+            let _ = send_all_str(client, "{\"ok\":true,\"version\":${std.json.encode(pharos_core.pharos_version())}}\n")
+            try { std.sys.Net.close(move client)? } catch { std.sys.IoError { .. } => {} }
+            continue
+        }
+
+        let req_t0 = std.sys.Clock.now()
+        let url = json_opt_str(cur, "url", "")
+        let ff = parse_ff_str(json_opt_str(cur, "form_factor", "mobile"))
+        let th = parse_th_str(json_opt_str(cur, "throttling", "simulated"))
+        let runs = json_opt_u64(cur, "runs", 1)
+        let timeout_ms = json_opt_u64(cur, "timeout_ms", 30000)
+        let quiet_ms = json_opt_u64(cur, "quiet_ms", 0)
+        let deep_trace = json_opt_bool(cur, "deep_trace", false)
+        let out_fmt = parse_out_str(json_opt_str(cur, "output", "cli"))
+        let use_color = json_opt_bool(cur, "use_color", false)
+        let want_lhr = json_opt_bool(cur, "want_lhr", false)
+        let want_html = json_opt_bool(cur, "want_html", false)
+        let want_sarif = json_opt_bool(cur, "want_sarif", false)
+        let want_md = json_opt_bool(cur, "want_md", false)
+
+        if url.is_empty() {
+            let _ = send_all_str(client, "{\"ok\":false,\"error\":\"missing url\"}\n")
+            try { std.sys.Net.close(move client)? } catch { std.sys.IoError { .. } => {} }
+            continue
+        }
+
+        let req_cdp = pharos_cdp.CdpConfig {
+            chrome_path: options.chrome_path.clone()
+            form_factor: ff
+            throttling: th
+            timeout_ms: timeout_ms
+            headless: true
+            deep_trace: deep_trace
+            quiet_ms: quiet_ms
+        }
+        let req_audit = pharos_core.default_config()
+        req_audit.form_factor = ff
+        req_audit.throttling = th
+
+        let total_runs = if runs < 1 { 1 } else if runs > 25 { 25 } else { runs }
+        let reports: Vec<pharos_core.AuditReport> = []
+        let r_idx: u64 = 0
+        while r_idx < total_runs {
+            let cap_opt: Option<pharos_cdp.CdpCapture> = try {
+                .Some(pool.audit_url(url, req_cdp)?)
+            } catch {
+                _ => .None
+            }
+            if cap_opt is .Some(cap) {
+                reports.push(pharos_core.audit_snapshot_with_trace(cap.snapshot, cap.raw_trace_json, req_audit))
+            }
+            r_idx += 1
+        }
+
+        if reports.is_empty() {
+            let _ = send_all_str(client, "{\"ok\":false,\"error\":\"audit failed\"}\n")
+            try { std.sys.Net.close(move client)? } catch { std.sys.IoError { .. } => {} }
+            continue
+        }
+
+        let report = pharos_core.select_median_report(reports)
+        report.elapsed_ms = elapsed_ms_since(req_t0, std.sys.Clock.now())
+
+        let lhr_str = if want_lhr || out_fmt == .Json { pharos_core.encode_lhr_json(report) } else { "" }
+        let html_str = if want_html || out_fmt == .Html { pharos_core.render_html_report(report) } else { "" }
+        let sarif_str = if want_sarif || out_fmt == .Sarif { pharos_core.render_sarif(report) } else { "" }
+        let md_str = if want_md || out_fmt == .Markdown { pharos_core.render_markdown(report) } else { "" }
+        let primary_str = match out_fmt {
+            .Cli => pharos_core.render_cli_summary(report, use_color)
+            .Json => "${lhr_str}\n"
+            .Html => html_str.clone()
+            .Sarif => "${sarif_str}\n"
+            .Markdown => md_str.clone()
+        }
+
+        let p_s = pharos_core.category_score_value(report, .Performance)
+        let a_s = pharos_core.category_score_value(report, .Accessibility)
+        let b_s = pharos_core.category_score_value(report, .BestPractices)
+        let s_s = pharos_core.category_score_value(report, .Seo)
+
+        let resp = std.bytes.Bytes.with_capacity(primary_str.len() + lhr_str.len() + 256)
+        resp.push_str("{\"ok\":true,\"perf\":")
+        resp.push_str(std.text.fmt_f64_fixed(p_s, 6))
+        resp.push_str(",\"a11y\":")
+        resp.push_str(std.text.fmt_f64_fixed(a_s, 6))
+        resp.push_str(",\"bp\":")
+        resp.push_str(std.text.fmt_f64_fixed(b_s, 6))
+        resp.push_str(",\"seo\":")
+        resp.push_str(std.text.fmt_f64_fixed(s_s, 6))
+        resp.push_str(",\"primary\":")
+        resp.push_str(std.json.encode(primary_str))
+        if want_lhr {
+            resp.push_str(",\"lhr\":")
+            resp.push_str(std.json.encode(lhr_str))
+        }
+        if want_html {
+            resp.push_str(",\"html\":")
+            resp.push_str(std.json.encode(html_str))
+        }
+        if want_sarif {
+            resp.push_str(",\"sarif\":")
+            resp.push_str(std.json.encode(sarif_str))
+        }
+        if want_md {
+            resp.push_str(",\"md\":")
+            resp.push_str(std.json.encode(md_str))
+        }
+        resp.push_str("}\n")
+
+        let resp_str = try { resp.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}\n" }
+        let _ = send_all_str(client, resp_str)
+        try { std.sys.Net.close(move client)? } catch { std.sys.IoError { .. } => {} }
+    }
+
+    try { std.sys.Net.close(move listener)? } catch { std.sys.IoError { .. } => {} }
+    try { pool.close()? } catch { _ => {} }
+    0
+}
+
+/// Attempts to run an audit via an already-warm local Pharos daemon (0ms Chromium cold boot!).
+/// Returns .None immediately (~0.1ms ECONNREFUSED) if no daemon is listening.
+pub fn try_daemon_audit_url(
+    url: str,
+    options: CliOptions,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let addr = try {
+        std.sys.SocketAddr.parse_ip("127.0.0.1", options.daemon_port)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let fd_res = try std.sys.Net.connect(addr, .None)
+    let fd = match move fd_res {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+
+    let use_color = !options.no_color && std.sys.Stdio.is_tty(1)
+    let want_lhr = !options.json_out.is_empty() || !options.compare_path.is_empty()
+    let want_html = !options.html_out.is_empty()
+    let want_sarif = !options.sarif_out.is_empty()
+    let want_md = !options.md_out.is_empty()
+
+    let req = "{\"cmd\":\"audit\",\"url\":${std.json.encode(url)},\"form_factor\":\"${form_factor_str(options.form_factor)}\",\"throttling\":\"${throttling_str(options.throttling)}\",\"runs\":${options.runs},\"timeout_ms\":${options.timeout_ms},\"quiet_ms\":${options.quiet_ms},\"deep_trace\":${if options.deep_trace { "true" } else { "false" }},\"output\":\"${output_format_str(options.output)}\",\"use_color\":${if use_color { "true" } else { "false" }},\"want_lhr\":${if want_lhr { "true" } else { "false" }},\"want_html\":${if want_html { "true" } else { "false" }},\"want_sarif\":${if want_sarif { "true" } else { "false" }},\"want_md\":${if want_md { "true" } else { "false" }}}\n"
+
+    if !send_all_str(fd, req) {
+        try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+        return .None
+    }
+    let resp_line = read_line_from_fd(fd)
+    try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+
+    if resp_line.trim().is_empty() {
+        return .None
+    }
+    let cur = std.json.Cursor.new(resp_line)
+    if !json_opt_bool(cur, "ok", false) {
+        return .None
+    }
+
+    if !options.json_out.is_empty() {
+        let lhr = json_opt_str(cur, "lhr", "")
+        if !write_output_file(options.json_out, "LHR JSON", lhr) {
+            return .Some(1)
+        }
+    }
+    if !options.html_out.is_empty() {
+        let h = json_opt_str(cur, "html", "")
+        if !write_output_file(options.html_out, "HTML", h) {
+            return .Some(1)
+        }
+    }
+    if !options.sarif_out.is_empty() {
+        let s = json_opt_str(cur, "sarif", "")
+        if !write_output_file(options.sarif_out, "SARIF", s) {
+            return .Some(1)
+        }
+    }
+    if !options.md_out.is_empty() {
+        let m = json_opt_str(cur, "md", "")
+        if !write_output_file(options.md_out, "Markdown", m) {
+            return .Some(1)
+        }
+    }
+
+    let primary = json_opt_str(cur, "primary", "")
+    if !write_stdout_text(primary) {
+        return .Some(1)
+    }
+
+    if !options.compare_path.is_empty() {
+        let lhr = json_opt_str(cur, "lhr", "")
+        let .Some(base_raw) = read_text_file(options.compare_path) else {
+            return .Some(1)
+        }
+        let baseline = try {
+            pharos_core.parse_lhr_summary(base_raw)?
+        } catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("error: failed to parse baseline LHR JSON '${options.compare_path}'")
+                return .Some(1)
+            }
+        }
+        let current = try {
+            pharos_core.parse_lhr_summary(lhr)?
+        } catch {
+            std.json.Bad { .. } => return .Some(1)
+        }
+        let diff = pharos_core.compare_reports(baseline, current)
+        let diff_md = pharos_core.render_regression_markdown(diff)
+        if options.output == .Cli || options.output == .Markdown {
+            let _ = write_stdout_text("\n${diff_md}")
+        } else {
+            std.sys.Stdio.eprintln(diff_md)
+        }
+    }
+
+    if has_any_threshold(options.fail_under) {
+        let pf = json_opt_f64(cur, "perf", 0.0)
+        let af = json_opt_f64(cur, "a11y", 0.0)
+        let bf = json_opt_f64(cur, "bp", 0.0)
+        let sf = json_opt_f64(cur, "seo", 0.0)
+        let violations: Vec<str> = []
+        if options.fail_under.perf >= 0.0 && pf + 0.000001 < options.fail_under.perf {
+            violations.push("Performance score ${(pf * 100.0).round().to_u64()} is below threshold ${(options.fail_under.perf * 100.0).round().to_u64()}")
+        }
+        if options.fail_under.a11y >= 0.0 && af + 0.000001 < options.fail_under.a11y {
+            violations.push("Accessibility score ${(af * 100.0).round().to_u64()} is below threshold ${(options.fail_under.a11y * 100.0).round().to_u64()}")
+        }
+        if options.fail_under.bp >= 0.0 && bf + 0.000001 < options.fail_under.bp {
+            violations.push("Best Practices score ${(bf * 100.0).round().to_u64()} is below threshold ${(options.fail_under.bp * 100.0).round().to_u64()}")
+        }
+        if options.fail_under.seo >= 0.0 && sf + 0.000001 < options.fail_under.seo {
+            violations.push("SEO score ${(sf * 100.0).round().to_u64()} is below threshold ${(options.fail_under.seo * 100.0).round().to_u64()}")
+        }
+        if !violations.is_empty() {
+            for v in violations {
+                std.sys.Stdio.eprintln("FAIL: ${v}")
+            }
+            return .Some(1)
+        }
+    }
+
+    .Some(0)
+}

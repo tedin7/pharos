@@ -1,0 +1,533 @@
+name: 'Pharos Web Audit'
+description: 'Run native Lighthouse v12/13 performance, accessibility, best-practices, and SEO audits with Pharos (SARIF, HTML, LHR JSON, PR diff comments).'
+author: 'Pharos Contributors'
+
+branding:
+  icon: 'compass'
+  color: 'blue'
+
+inputs:
+  url:
+    description: 'Target URL to audit (or root URL when crawl is true).'
+    required: true
+  crawl:
+    description: 'Enable two-stage whole-site crawl (--crawl).'
+    required: false
+    default: 'false'
+  cdp-mode:
+    description: 'CDP collection mode: smart, all, or static-only.'
+    required: false
+    default: 'smart'
+  form-factor:
+    description: 'Emulation form factor: mobile or desktop.'
+    required: false
+    default: 'mobile'
+  fail-under:
+    description: 'Minimum category score thresholds (e.g. perf=80,a11y=90,seo=90,bp=90).'
+    required: false
+    default: ''
+  baseline:
+    description: 'Path to baseline Lighthouse LHR JSON file for regression comparison (--compare).'
+    required: false
+    default: ''
+  sarif-out:
+    description: 'Output path for SARIF 2.1.0 report.'
+    required: false
+    default: 'pharos.sarif'
+  html-out:
+    description: 'Output path for self-contained HTML report.'
+    required: false
+    default: 'pharos-report.html'
+  json-out:
+    description: 'Output path for Lighthouse v12/13 LHR JSON report.'
+    required: false
+    default: 'pharos.lhr.json'
+  pharos-version:
+    description: 'Pharos release tag to install if not already on PATH (e.g. v0.1.0 or latest).'
+    required: false
+    default: 'latest'
+  post-pr-comment:
+    description: 'Post or update a sticky Markdown summary & diff comment on pull requests.'
+    required: false
+    default: 'false'
+  upload-sarif:
+    description: 'Upload generated SARIF report to GitHub Code Scanning.'
+    required: false
+    default: 'false'
+  github-token:
+    description: 'GitHub token for release downloads, PR comments, and SARIF upload.'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  perf-score:
+    description: 'Performance category score (0-100).'
+    value: ${{ steps.scores.outputs.perf-score }}
+  a11y-score:
+    description: 'Accessibility category score (0-100).'
+    value: ${{ steps.scores.outputs.a11y-score }}
+  bp-score:
+    description: 'Best Practices category score (0-100).'
+    value: ${{ steps.scores.outputs.bp-score }}
+  seo-score:
+    description: 'SEO category score (0-100).'
+    value: ${{ steps.scores.outputs.seo-score }}
+  sarif-path:
+    description: 'Path to generated SARIF 2.1.0 report.'
+    value: ${{ steps.audit.outputs.sarif-path }}
+  html-path:
+    description: 'Path to generated self-contained HTML report.'
+    value: ${{ steps.audit.outputs.html-path }}
+  json-path:
+    description: 'Path to generated Lighthouse LHR JSON report.'
+    value: ${{ steps.audit.outputs.json-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        PHAROS_URL: ${{ inputs.url }}
+        PHAROS_CRAWL: ${{ inputs.crawl }}
+        PHAROS_CDP_MODE: ${{ inputs.cdp-mode }}
+        PHAROS_FORM_FACTOR: ${{ inputs.form-factor }}
+        PHAROS_POST_PR_COMMENT: ${{ inputs.post-pr-comment }}
+        PHAROS_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "$PHAROS_URL" ]]; then
+          echo "::error::Input 'url' must not be empty."
+          exit 1
+        fi
+
+        case "$PHAROS_CDP_MODE" in
+          smart|all|static-only) ;;
+          *)
+            echo "::error::Invalid cdp-mode '$PHAROS_CDP_MODE'. Expected one of: smart, all, static-only."
+            exit 1
+            ;;
+        esac
+
+        case "$PHAROS_FORM_FACTOR" in
+          mobile|desktop) ;;
+          *)
+            echo "::error::Invalid form-factor '$PHAROS_FORM_FACTOR'. Expected one of: mobile, desktop."
+            exit 1
+            ;;
+        esac
+
+        for flag_name in PHAROS_CRAWL PHAROS_POST_PR_COMMENT PHAROS_UPLOAD_SARIF; do
+          val="${!flag_name}"
+          if [[ "$val" != "true" && "$val" != "false" ]]; then
+            echo "::error::Boolean input $flag_name must be 'true' or 'false' (got '$val')."
+            exit 1
+          fi
+        done
+
+    - name: Resolve or install Pharos binary
+      id: install
+      shell: bash
+      env:
+        PHAROS_VERSION: ${{ inputs.pharos-version }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+
+        if command -v pharos >/dev/null 2>&1; then
+          BIN_PATH="$(command -v pharos)"
+          echo "Using existing pharos binary on PATH: $BIN_PATH"
+          echo "bin=$BIN_PATH" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        case "${RUNNER_OS:-Linux}" in
+          Linux) os_slug="linux" ;;
+          macOS) os_slug="macos" ;;
+          *)
+            echo "::error::Unsupported runner OS '${RUNNER_OS:-unknown}'. Install pharos on PATH before running this action."
+            exit 1
+            ;;
+        esac
+
+        case "${RUNNER_ARCH:-X64}" in
+          X64) arch_slug="x86_64" ;;
+          ARM64) arch_slug="aarch64" ;;
+          *)
+            echo "::error::Unsupported runner architecture '${RUNNER_ARCH:-unknown}'."
+            exit 1
+            ;;
+        esac
+
+        INSTALL_DIR="${RUNNER_TEMP}/pharos-bin"
+        mkdir -p "$INSTALL_DIR"
+
+        REPO="tedin7/pharos"
+        ASSET_TAR="pharos-${os_slug}-${arch_slug}.tar.gz"
+        ASSET_BIN="pharos-${os_slug}-${arch_slug}"
+
+        if [[ "$PHAROS_VERSION" == "latest" ]]; then
+          BASE_URL="https://github.com/${REPO}/releases/latest/download"
+        else
+          TAG="$PHAROS_VERSION"
+          [[ "$TAG" == v* ]] || TAG="v${TAG}"
+          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+        fi
+
+        AUTH_ARGS=()
+        if [[ -n "${GH_TOKEN:-}" ]]; then
+          AUTH_ARGS=(-H "Authorization: Bearer ${GH_TOKEN}")
+        fi
+
+        TMP_ARCHIVE="${INSTALL_DIR}/${ASSET_TAR}"
+        TMP_BIN="${INSTALL_DIR}/pharos"
+
+        if curl -fsSL "${AUTH_ARGS[@]}" -o "$TMP_ARCHIVE" "${BASE_URL}/${ASSET_TAR}"; then
+          if curl -fsSL "${AUTH_ARGS[@]}" -o "${TMP_ARCHIVE}.sha256" "${BASE_URL}/${ASSET_TAR}.sha256" 2>/dev/null; then
+            (cd "$INSTALL_DIR" && sha256sum -c "${ASSET_TAR}.sha256")
+          fi
+          tar -xzf "$TMP_ARCHIVE" -C "$INSTALL_DIR"
+          rm -f "$TMP_ARCHIVE" "${TMP_ARCHIVE}.sha256"
+        elif curl -fsSL "${AUTH_ARGS[@]}" -o "$TMP_BIN" "${BASE_URL}/${ASSET_BIN}"; then
+          :
+        else
+          echo "::error::Failed to download Pharos (${PHAROS_VERSION}) for ${os_slug}-${arch_slug} from ${BASE_URL}."
+          exit 1
+        fi
+
+        if [[ ! -f "$TMP_BIN" ]]; then
+          FOUND_BIN="$(find "$INSTALL_DIR" -maxdepth 2 -type f -name pharos | head -n 1 || true)"
+          if [[ -z "$FOUND_BIN" ]]; then
+            echo "::error::Downloaded archive did not contain a 'pharos' executable."
+            exit 1
+          fi
+          mv "$FOUND_BIN" "$TMP_BIN"
+        fi
+
+        chmod +x "$TMP_BIN"
+        echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+        echo "bin=$TMP_BIN" >> "$GITHUB_OUTPUT"
+        echo "Installed Pharos binary to $TMP_BIN"
+
+    - name: Run Pharos audit
+      id: audit
+      shell: bash
+      env:
+        PHAROS_BIN: ${{ steps.install.outputs.bin }}
+        PHAROS_URL: ${{ inputs.url }}
+        PHAROS_CRAWL: ${{ inputs.crawl }}
+        PHAROS_CDP_MODE: ${{ inputs.cdp-mode }}
+        PHAROS_FORM_FACTOR: ${{ inputs.form-factor }}
+        PHAROS_FAIL_UNDER: ${{ inputs.fail-under }}
+        PHAROS_BASELINE: ${{ inputs.baseline }}
+        PHAROS_SARIF_OUT: ${{ inputs.sarif-out }}
+        PHAROS_HTML_OUT: ${{ inputs.html-out }}
+        PHAROS_JSON_OUT: ${{ inputs.json-out }}
+      run: |
+        set -euo pipefail
+
+        mkdir -p "$(dirname "$PHAROS_SARIF_OUT")" "$(dirname "$PHAROS_HTML_OUT")" "$(dirname "$PHAROS_JSON_OUT")"
+
+        ARGS=(
+          audit "$PHAROS_URL"
+          --form-factor "$PHAROS_FORM_FACTOR"
+          --json-out "$PHAROS_JSON_OUT"
+          --html-out "$PHAROS_HTML_OUT"
+          --sarif-out "$PHAROS_SARIF_OUT"
+        )
+
+        if [[ "$PHAROS_CDP_MODE" == "static-only" ]]; then
+          ARGS+=(--static-only)
+        else
+          ARGS+=(--cdp "$PHAROS_CDP_MODE")
+        fi
+
+        if [[ "$PHAROS_CRAWL" == "true" ]]; then
+          ARGS+=(--crawl)
+        fi
+
+        if [[ -n "$PHAROS_BASELINE" ]]; then
+          if [[ -f "$PHAROS_BASELINE" ]]; then
+            ARGS+=(--compare "$PHAROS_BASELINE")
+          else
+            echo "::warning::Baseline file '$PHAROS_BASELINE' not found; running without --compare."
+          fi
+        fi
+
+        if [[ -n "$PHAROS_FAIL_UNDER" ]]; then
+          ARGS+=(--fail-under "$PHAROS_FAIL_UNDER")
+        fi
+
+        COMPARE_MD_FILE="${RUNNER_TEMP}/pharos-compare.md"
+        echo "Running: $PHAROS_BIN ${ARGS[*]}"
+
+        set +e
+        "$PHAROS_BIN" "${ARGS[@]}" | tee "$COMPARE_MD_FILE"
+        AUDIT_EXIT="${PIPESTATUS[0]}"
+        set -e
+
+        echo "exit-code=${AUDIT_EXIT}" >> "$GITHUB_OUTPUT"
+        echo "compare-file=${COMPARE_MD_FILE}" >> "$GITHUB_OUTPUT"
+        echo "sarif-path=${PHAROS_SARIF_OUT}" >> "$GITHUB_OUTPUT"
+        echo "html-path=${PHAROS_HTML_OUT}" >> "$GITHUB_OUTPUT"
+        echo "json-path=${PHAROS_JSON_OUT}" >> "$GITHUB_OUTPUT"
+
+        if [[ -f "$PHAROS_SARIF_OUT" ]]; then
+          echo "sarif-exists=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "sarif-exists=false" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [[ ! -f "$PHAROS_JSON_OUT" ]]; then
+          echo "::error::Pharos did not produce LHR JSON at '${PHAROS_JSON_OUT}' (exit code ${AUDIT_EXIT})."
+          exit "${AUDIT_EXIT:-1}"
+        fi
+
+    - name: Extract category scores and write step summary
+      id: scores
+      shell: bash
+      env:
+        PHAROS_JSON_OUT: ${{ steps.audit.outputs.json-path }}
+        PHAROS_BASELINE: ${{ inputs.baseline }}
+        PHAROS_URL: ${{ inputs.url }}
+        PHAROS_FORM_FACTOR: ${{ inputs.form-factor }}
+        PHAROS_CDP_MODE: ${{ inputs.cdp-mode }}
+        PHAROS_FAIL_UNDER: ${{ inputs.fail-under }}
+        AUDIT_EXIT: ${{ steps.audit.outputs.exit-code }}
+      run: |
+        set -euo pipefail
+
+        SUMMARY_MD="${RUNNER_TEMP}/pharos-summary.md"
+
+        node - "$PHAROS_JSON_OUT" "$PHAROS_BASELINE" "$SUMMARY_MD" <<'NODE'
+        const fs = require('node:fs');
+
+        const [jsonPath, baselinePath, summaryOut] = process.argv.slice(2);
+        const lhr = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+        const base = baselinePath && fs.existsSync(baselinePath)
+          ? JSON.parse(fs.readFileSync(baselinePath, 'utf8'))
+          : null;
+
+        const scoreOf = (doc, id) => {
+          const raw = doc?.categories?.[id]?.score;
+          return typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw * 100) : null;
+        };
+
+        const cats = [
+          { key: 'perf-score', id: 'performance', label: 'Performance' },
+          { key: 'a11y-score', id: 'accessibility', label: 'Accessibility' },
+          { key: 'bp-score', id: 'best-practices', label: 'Best Practices' },
+          { key: 'seo-score', id: 'seo', label: 'SEO' },
+        ];
+
+        const badge = (score) => {
+          if (score === null) return 'N/A';
+          if (score >= 90) return `🟢 **${score}**`;
+          if (score >= 50) return `🟠 **${score}**`;
+          return `🔴 **${score}**`;
+        };
+
+        const fmtDelta = (curr, prev) => {
+          if (curr === null || prev === null) return '—';
+          const d = curr - prev;
+          if (d === 0) return '0';
+          return d > 0 ? `+${d}` : `${d}`;
+        };
+
+        const ghOutput = process.env.GITHUB_OUTPUT;
+        for (const c of cats) {
+          const val = scoreOf(lhr, c.id);
+          if (ghOutput) {
+            fs.appendFileSync(ghOutput, `${c.key}=${val === null ? '' : val}\n`);
+          }
+        }
+
+        const lines = [];
+        lines.push('<!-- pharos-audit-comment -->');
+        lines.push('## Pharos Audit Report');
+        lines.push('');
+        lines.push(
+          `- **URL:** ${lhr.finalDisplayedUrl || lhr.finalUrl || process.env.PHAROS_URL || 'unknown'}`
+        );
+        lines.push(
+          `- **Profile:** \`${process.env.PHAROS_FORM_FACTOR || 'mobile'}\` · **CDP:** \`${process.env.PHAROS_CDP_MODE || 'smart'}\`${process.env.PHAROS_FAIL_UNDER ? ` · **Gate:** \`${process.env.PHAROS_FAIL_UNDER}\`` : ''}`
+        );
+        lines.push(
+          `- **Status:** ${process.env.AUDIT_EXIT === '0' ? '✅ Passed' : '❌ Failed threshold gate'}`
+        );
+        lines.push('');
+
+        if (base) {
+          lines.push('| Category | Baseline | Current | Delta |');
+          lines.push('| --- | ---: | ---: | ---: |');
+          for (const c of cats) {
+            const curr = scoreOf(lhr, c.id);
+            const prev = scoreOf(base, c.id);
+            lines.push(`| ${c.label} | ${prev === null ? 'N/A' : prev} | ${badge(curr)} | ${fmtDelta(curr, prev)} |`);
+          }
+        } else {
+          lines.push('| Category | Score |');
+          lines.push('| --- | ---: |');
+          for (const c of cats) {
+            const curr = scoreOf(lhr, c.id);
+            lines.push(`| ${c.label} | ${badge(curr)} |`);
+          }
+        }
+
+        const cwvIds = [
+          ['first-contentful-paint', 'FCP'],
+          ['largest-contentful-paint', 'LCP'],
+          ['total-blocking-time', 'TBT'],
+          ['cumulative-layout-shift', 'CLS'],
+          ['speed-index', 'SI'],
+        ];
+        const cwvRows = cwvIds
+          .map(([id, label]) => {
+            const a = lhr?.audits?.[id];
+            if (!a || (a.displayValue === undefined && a.numericValue === undefined)) return null;
+            const val = a.displayValue || String(a.numericValue);
+            const prevA = base?.audits?.[id];
+            const prevVal = prevA ? (prevA.displayValue || String(prevA.numericValue ?? '—')) : null;
+            return { label, val, prevVal };
+          })
+          .filter(Boolean);
+
+        if (cwvRows.length > 0) {
+          lines.push('');
+          lines.push('### Core Web Vitals');
+          lines.push('');
+          if (base) {
+            lines.push('| Metric | Baseline | Current |');
+            lines.push('| --- | ---: | ---: |');
+            for (const r of cwvRows) {
+              lines.push(`| ${r.label} | ${r.prevVal ?? '—'} | ${r.val} |`);
+            }
+          } else {
+            lines.push('| Metric | Value |');
+            lines.push('| --- | ---: |');
+            for (const r of cwvRows) {
+              lines.push(`| ${r.label} | ${r.val} |`);
+            }
+          }
+        }
+
+        const failing = Object.values(lhr?.audits || {})
+          .filter((a) => typeof a?.score === 'number' && a.score < 0.9 && a.scoreDisplayMode !== 'informative' && a.scoreDisplayMode !== 'notApplicable')
+          .sort((a, b) => a.score - b.score)
+          .slice(0, 8);
+
+        if (failing.length > 0) {
+          lines.push('');
+          lines.push('<details><summary>Top Failing Audits (' + failing.length + ')</summary>');
+          lines.push('');
+          lines.push('| Audit | Score | Details |');
+          lines.push('| --- | ---: | --- |');
+          for (const a of failing) {
+            const title = (a.title || a.id || '').replace(/\|/g, '\\|');
+            const detail = (a.displayValue || '').replace(/\|/g, '\\|');
+            lines.push(`| \`${a.id}\` — ${title} | ${Math.round(a.score * 100)} | ${detail} |`);
+          }
+          lines.push('');
+          lines.push('</details>');
+        }
+
+        const md = lines.join('\n') + '\n';
+        fs.writeFileSync(summaryOut, md, 'utf8');
+        if (process.env.GITHUB_STEP_SUMMARY) {
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md, 'utf8');
+        }
+        NODE
+
+        echo "summary-md=${SUMMARY_MD}" >> "$GITHUB_OUTPUT"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: inputs.upload-sarif == 'true' && steps.audit.outputs.sarif-exists == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.audit.outputs.sarif-path }}
+        category: pharos-${{ inputs.form-factor }}
+        token: ${{ inputs.github-token }}
+
+    - name: Post or update PR comment
+      if: inputs.post-pr-comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        SUMMARY_MD: ${{ steps.scores.outputs.summary-md }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "${PR_NUMBER:-}" ]]; then
+          echo "::warning::No pull request number found; skipping PR comment."
+          exit 0
+        fi
+
+        node - "$SUMMARY_MD" <<'NODE'
+        const fs = require('node:fs');
+
+        const summaryPath = process.argv[2];
+        const token = process.env.GH_TOKEN;
+        const repo = process.env.GITHUB_REPOSITORY;
+        const prNumber = process.env.PR_NUMBER;
+        const apiBase = process.env.GITHUB_API_URL || 'https://api.github.com';
+        const marker = '<!-- pharos-audit-comment -->';
+
+        if (!token || !repo || !prNumber) {
+          console.warn('Missing token/repo/PR number; skipping PR comment.');
+          process.exit(0);
+        }
+
+        const body = fs.readFileSync(summaryPath, 'utf8');
+        const headers = {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'Content-Type': 'application/json',
+          'User-Agent': 'pharos-github-action',
+          'X-GitHub-Api-Version': '2022-11-28',
+        };
+
+        (async () => {
+          const listUrl = `${apiBase}/repos/${repo}/issues/${prNumber}/comments?per_page=100`;
+          const listRes = await fetch(listUrl, { headers });
+          if (!listRes.ok) {
+            throw new Error(`Failed to list PR comments: HTTP ${listRes.status}`);
+          }
+          const comments = await listRes.json();
+          const existing = Array.isArray(comments)
+            ? comments.find((c) => typeof c.body === 'string' && c.body.includes(marker))
+            : null;
+
+          const targetUrl = existing
+            ? `${apiBase}/repos/${repo}/issues/comments/${existing.id}`
+            : `${apiBase}/repos/${repo}/issues/${prNumber}/comments`;
+          const method = existing ? 'PATCH' : 'POST';
+
+          const res = await fetch(targetUrl, {
+            method,
+            headers,
+            body: JSON.stringify({ body }),
+          });
+          if (!res.ok) {
+            const text = await res.text();
+            throw new Error(`Failed to ${method} PR comment: HTTP ${res.status} ${text}`);
+          }
+          console.log(`${existing ? 'Updated' : 'Created'} Pharos PR comment on #${prNumber}.`);
+        })().catch((err) => {
+          console.error(`::warning::${err.message}`);
+          process.exit(0);
+        });
+        NODE
+
+    - name: Enforce fail-under gate
+      shell: bash
+      env:
+        AUDIT_EXIT: ${{ steps.audit.outputs.exit-code }}
+      run: |
+        set -euo pipefail
+        if [[ "$AUDIT_EXIT" != "0" ]]; then
+          echo "::error::Pharos audit failed with exit code ${AUDIT_EXIT} (threshold gate or audit error)."
+          exit "$AUDIT_EXIT"
+        fi

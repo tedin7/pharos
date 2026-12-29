@@ -1,0 +1,11 @@
+Package {
+    name: "pharos_wasm"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: ["pharos_*"]
+    }
+    deps: [
+        Dep { name: "pharos_core" }
+    ]
+}

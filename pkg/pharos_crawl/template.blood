@@ -1,0 +1,1128 @@
+namespace pharos_crawl
+
+pub struct UrlCluster {
+    pub pattern: str
+    pub representative_url: str
+    pub urls: Vec<str>
+}
+
+pub struct RobotsPolicy {
+    pub valid: bool
+    pub sitemaps: Vec<str>
+    pub disallowed: Vec<str>
+    pub allowed: Vec<str>
+}
+
+struct ParsedUrl {
+    scheme: str
+    host: str
+    port: str
+    path: str
+    query: str
+}
+
+fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+fn eq_ascii_ci(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0..n {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn starts_with_ci(s: str, prefix: str) -> bool {
+    let pn = prefix.len()
+    if s.len() < pn {
+        return false
+    }
+    for i in 0..pn {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn slice_str(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    if start >= end || start >= n {
+        return ""
+    }
+    let hi = if end > n { n } else { end }
+    let lo = s.floor_char_boundary(start)
+    let clamped_hi = s.floor_char_boundary(hi)
+    if lo >= clamped_hi {
+        return ""
+    }
+    s[lo..clamped_hi].clone()
+}
+
+fn find_byte_from(s: str, target: u8, start: u64) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn find_substr_ci_from(hay: str, needle: str, start: u64) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0 {
+        return .Some(start)
+    }
+    if start + nn > hn {
+        return .None
+    }
+    let limit = hn - nn
+    let i = start
+    while i <= limit {
+        let matched = for j in 0..nn {
+            if ascii_lower_byte(hay.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn strip_fragment(s: str) -> str {
+    match find_byte_from(s, '#', 0) {
+        .Some(idx) => slice_str(s, 0, idx)
+        .None => s.clone()
+    }
+}
+
+fn is_valid_scheme_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '+' || b == '-' || b == '.'
+}
+
+fn extract_scheme(s: str) -> Option<str> {
+    let n = s.len()
+    if n == 0 || !is_ascii_alpha(s.byte(0)) {
+        return .None
+    }
+    for i in 1..n {
+        let b = s.byte(i)
+        if b == ':' {
+            return .Some(ascii_lower(slice_str(s, 0, i)))
+        }
+        if !is_valid_scheme_char(b) {
+            return .None
+        }
+    }
+    .None
+}
+
+fn effective_port(scheme: str, port: str) -> str {
+    if port.is_empty() {
+        if scheme == "https" {
+            return "443"
+        }
+        if scheme == "http" {
+            return "80"
+        }
+        return ""
+    }
+    port.clone()
+}
+
+fn normalize_port(scheme: str, port: str) -> str {
+    if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+        return ""
+    }
+    port.clone()
+}
+
+fn parse_absolute_url(raw: str) -> Option<ParsedUrl> {
+    let clean = strip_fragment(raw.trim())
+    let .Some(scheme) = extract_scheme(clean) else {
+        return .None
+    }
+    if scheme != "http" && scheme != "https" {
+        return .None
+    }
+    let prefix_len = scheme.len() + 3
+    if clean.len() < prefix_len {
+        return .None
+    }
+    if clean.byte(scheme.len()) != ':' || clean.byte(scheme.len() + 1) != '/' || clean.byte(scheme.len() + 2) != '/' {
+        return .None
+    }
+
+    let n = clean.len()
+    let auth_end = n
+    let i = prefix_len
+    while i < n {
+        let b = clean.byte(i)
+        if b == '/' || b == '?' {
+            auth_end = i
+            break
+        }
+        i += 1
+    }
+
+    let authority = slice_str(clean, prefix_len, auth_end)
+    if authority.is_empty() {
+        return .None
+    }
+
+    // Strip userinfo if present (user:pass@host)
+    let host_port = match find_byte_from(authority, '@', 0) {
+        .Some(at_idx) => slice_str(authority, at_idx + 1, authority.len())
+        .None => authority
+    }
+    if host_port.is_empty() {
+        return .None
+    }
+
+    let host = ""
+    let port = ""
+    if host_port.byte(0) == '[' {
+        // IPv6 literal [::1]:8080
+        let .Some(close_idx) = find_byte_from(host_port, ']', 1) else {
+            return .None
+        }
+        host = ascii_lower(slice_str(host_port, 0, close_idx + 1))
+        if close_idx + 1 < host_port.len() {
+            if host_port.byte(close_idx + 1) != ':' {
+                return .None
+            }
+            port = slice_str(host_port, close_idx + 2, host_port.len())
+        }
+    } else {
+        match find_byte_from(host_port, ':', 0) {
+            .Some(colon_idx) => {
+                host = ascii_lower(slice_str(host_port, 0, colon_idx))
+                port = slice_str(host_port, colon_idx + 1, host_port.len())
+            }
+            .None => {
+                host = ascii_lower(host_port)
+            }
+        }
+    }
+
+    if host.is_empty() {
+        return .None
+    }
+    // Validate port is digits if present
+    for pi in 0..port.len() {
+        if !is_ascii_digit(port.byte(pi)) {
+            return .None
+        }
+    }
+    // Reject whitespace or control chars inside host
+    for hi in 0..host.len() {
+        let hb = host.byte(hi)
+        if hb <= 32 || hb == 127 {
+            return .None
+        }
+    }
+
+    let rest = slice_str(clean, auth_end, n)
+    let path = "/"
+    let query = ""
+    if !rest.is_empty() {
+        match find_byte_from(rest, '?', 0) {
+            .Some(q_idx) => {
+                let p_raw = slice_str(rest, 0, q_idx)
+                path = if p_raw.is_empty() { "/" } else { p_raw }
+                query = slice_str(rest, q_idx + 1, rest.len())
+            }
+            .None => {
+                path = rest
+            }
+        }
+    }
+
+    .Some(ParsedUrl {
+        scheme
+        host
+        port: normalize_port(scheme, port)
+        path
+        query
+    })
+}
+
+fn normalize_path(raw_path: str) -> str {
+    let parts = raw_path.split("/")
+    let stack: Vec<str> = []
+    for seg in parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0 {
+                stack = stack.slice(0, stack.len() - 1)
+            }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    if stack.is_empty() {
+        return "/"
+    }
+    let out = std.bytes.Bytes.new()
+    for seg in stack {
+        out.push_byte('/')
+        out.push_str(seg)
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "/"
+    }
+}
+
+fn format_parsed_url(u: ParsedUrl) -> str {
+    let out = "${u.scheme}://${u.host}"
+    if !u.port.is_empty() {
+        out.push(":")
+        out.push(u.port)
+    }
+    out.push(normalize_path(u.path))
+    if !u.query.is_empty() {
+        out.push("?")
+        out.push(u.query)
+    }
+    out
+}
+
+fn base_directory(path: str) -> str {
+    let n = path.len()
+    if n == 0 {
+        return "/"
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0..n {
+        if path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => slice_str(path, 0, idx + 1)
+        .None => "/"
+    }
+}
+
+pub fn normalize_url(base_url: str, raw_href: str) -> Option<str> {
+    let trimmed = raw_href.trim()
+    if trimmed.is_empty() || trimmed.byte(0) == '#' {
+        return .None
+    }
+
+    let without_frag = strip_fragment(trimmed)
+    if without_frag.is_empty() {
+        return .None
+    }
+
+    // Check explicit scheme first
+    if extract_scheme(without_frag) is .Some(scheme) {
+        if scheme != "http" && scheme != "https" {
+            return .None
+        }
+        let .Some(parsed) = parse_absolute_url(without_frag) else {
+            return .None
+        }
+        return .Some(format_parsed_url(parsed))
+    }
+
+    // Relative URL requires a valid http/https base URL
+    let .Some(base) = parse_absolute_url(base_url) else {
+        return .None
+    }
+
+    // Protocol-relative URL: //example.com/path
+    if without_frag.starts_with("//") {
+        let combined = "${base.scheme}:${without_frag}"
+        let .Some(parsed) = parse_absolute_url(combined) else {
+            return .None
+        }
+        return .Some(format_parsed_url(parsed))
+    }
+
+    // Query-only relative URL: ?a=1
+    if without_frag.byte(0) == '?' {
+        let resolved = ParsedUrl {
+            scheme: base.scheme
+            host: base.host
+            port: base.port
+            path: base.path
+            query: slice_str(without_frag, 1, without_frag.len())
+        }
+        return .Some(format_parsed_url(resolved))
+    }
+
+    let rel_path = ""
+    let rel_query = ""
+    match find_byte_from(without_frag, '?', 0) {
+        .Some(q_idx) => {
+            rel_path = slice_str(without_frag, 0, q_idx)
+            rel_query = slice_str(without_frag, q_idx + 1, without_frag.len())
+        }
+        .None => {
+            rel_path = without_frag
+        }
+    }
+
+    let full_path = if rel_path.starts_with("/") {
+        rel_path
+    } else {
+        let dir = base_directory(base.path)
+        "${dir}${rel_path}"
+    }
+
+    let resolved = ParsedUrl {
+        scheme: base.scheme
+        host: base.host
+        port: base.port
+        path: full_path
+        query: rel_query
+    }
+    .Some(format_parsed_url(resolved))
+}
+
+pub fn same_origin(a: str, b: str) -> bool {
+    let .Some(pa) = parse_absolute_url(a) else {
+        return false
+    }
+    let .Some(pb) = parse_absolute_url(b) else {
+        return false
+    }
+    pa.scheme == pb.scheme
+        && pa.host == pb.host
+        && effective_port(pa.scheme, pa.port) == effective_port(pb.scheme, pb.port)
+}
+
+pub fn url_origin(url: str) -> Option<str> {
+    let .Some(p) = parse_absolute_url(url) else {
+        return .None
+    }
+    if p.port.is_empty() {
+        .Some("${p.scheme}://${p.host}")
+    } else {
+        .Some("${p.scheme}://${p.host}:${p.port}")
+    }
+}
+
+pub fn url_path_and_query(url: str) -> str {
+    match parse_absolute_url(url) {
+        .Some(p) => {
+            let norm_path = normalize_path(p.path)
+            if p.query.is_empty() {
+                norm_path
+            } else {
+                "${norm_path}?${p.query}"
+            }
+        }
+        .None => {
+            let s = strip_fragment(url.trim())
+            if s.is_empty() { "/" } else { s }
+        }
+    }
+}
+
+fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_all_hex(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_ascii_hex(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_iso_date_segment(s: str) -> bool {
+    if s.len() != 10 {
+        return false
+    }
+    if s.byte(4) != '-' || s.byte(7) != '-' {
+        return false
+    }
+    for i in 0..10 {
+        if i == 4 || i == 7 {
+            continue
+        }
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    let month = ((s.byte(5) - '0') * 10 + (s.byte(6) - '0')).to_u64()
+    let day = ((s.byte(8) - '0') * 10 + (s.byte(9) - '0')).to_u64()
+    month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+fn is_uuid_segment(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' {
+                return false
+            }
+        } else {
+            if !is_ascii_hex(b) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn has_hyphen_or_digit(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '-' || is_ascii_digit(b) {
+            return true
+        }
+    }
+    false
+}
+
+fn classify_segment(seg: str, index: u64) -> str {
+    if is_iso_date_segment(seg) {
+        return ":date"
+    }
+    if is_uuid_segment(seg) {
+        return ":uuid"
+    }
+    if is_all_digits(seg) {
+        return ":id"
+    }
+    if seg.len() >= 8 && is_all_hex(seg) {
+        return ":hash"
+    }
+    if index > 0 && has_hyphen_or_digit(seg) {
+        return ":slug"
+    }
+    seg.clone()
+}
+
+pub fn url_template_pattern(url: str) -> str {
+    let raw_path = match parse_absolute_url(url) {
+        .Some(p) => normalize_path(p.path)
+        .None => {
+            let no_frag = strip_fragment(url.trim())
+            let no_q = match find_byte_from(no_frag, '?', 0) {
+                .Some(q_idx) => slice_str(no_frag, 0, q_idx)
+                .None => no_frag
+            }
+            normalize_path(no_q)
+        }
+    }
+
+    if raw_path == "/" {
+        return "/"
+    }
+
+    let parts = raw_path.split("/")
+    let segs: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() {
+            segs.push(p.clone())
+        }
+    }
+    if segs.is_empty() {
+        return "/"
+    }
+
+    let out = std.bytes.Bytes.new()
+    for i in 0..segs.len() {
+        out.push_byte('/')
+        out.push_str(classify_segment(segs[i], i))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "/"
+    }
+}
+
+fn is_better_representative(candidate: str, current: str) -> bool {
+    let cand_has_q = candidate.contains("?")
+    let cur_has_q = current.contains("?")
+    if cand_has_q != cur_has_q {
+        return !cand_has_q
+    }
+    if candidate.len() != current.len() {
+        return candidate.len() < current.len()
+    }
+    candidate < current
+}
+
+pub fn cluster_urls(urls: Vec<str>) -> Vec<UrlCluster> {
+    let pattern_to_idx: Map<str, u64> = Map.new<str, u64>()
+    let clusters: Vec<UrlCluster> = []
+    let seen_urls: Set<str> = Set.new<str>()
+
+    for raw_url in urls {
+        let u = raw_url.trim()
+        if u.is_empty() || seen_urls.contains(u) {
+            continue
+        }
+        let _ = seen_urls.insert(u.clone())
+        let pat = url_template_pattern(u)
+        match pattern_to_idx.lookup(pat) {
+            .Some(idx) => {
+                clusters[idx].urls.push(u.clone())
+                if is_better_representative(u, clusters[idx].representative_url) {
+                    clusters[idx].representative_url = u.clone()
+                }
+            }
+            .None => {
+                let idx = clusters.len()
+                pattern_to_idx.insert(pat.clone(), idx)
+                let member_urls: Vec<str> = []
+                member_urls.push(u.clone())
+                clusters.push(UrlCluster {
+                    pattern: pat
+                    representative_url: u
+                    urls: member_urls
+                })
+            }
+        }
+    }
+    clusters
+}
+
+fn unescape_xml_entities(s: str) -> str {
+    let s1 = s.replace("&amp;", "&")
+    let s2 = s1.replace("&lt;", "<")
+    let s3 = s2.replace("&gt;", ">")
+    let s4 = s3.replace("&quot;", "\"")
+    s4.replace("&apos;", "'")
+}
+
+fn strip_cdata(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("<![CDATA[") && t.ends_with("]]>") && t.len() >= 12 {
+        return slice_str(t, 9, t.len() - 3).trim()
+    }
+    t
+}
+
+pub fn parse_sitemap_urls(xml: str, max_urls: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_urls == 0 || xml.is_empty() {
+        return out
+    }
+    let seen: Set<str> = Set.new<str>()
+    let pos: u64 = 0
+    let n = xml.len()
+
+    while pos < n && out.len() < max_urls {
+        let .Some(open_start) = find_substr_ci_from(xml, "<loc", pos) else {
+            break
+        }
+        // Verify tag boundary after "<loc" (must be '>' or whitespace)
+        let after_tag = open_start + 4
+        if after_tag >= n {
+            break
+        }
+        let next_b = xml.byte(after_tag)
+        if next_b != '>' && !is_ascii_space(next_b) {
+            pos = after_tag
+            continue
+        }
+        let .Some(gt_idx) = find_byte_from(xml, '>', after_tag) else {
+            break
+        }
+        let content_start = gt_idx + 1
+        let .Some(close_idx) = find_substr_ci_from(xml, "</loc>", content_start) else {
+            break
+        }
+        let raw_val = slice_str(xml, content_start, close_idx)
+        let unescaped = unescape_xml_entities(strip_cdata(raw_val)).trim()
+        if !unescaped.is_empty() && !seen.contains(unescaped) {
+            let _ = seen.insert(unescaped.clone())
+            out.push(unescaped)
+        }
+        pos = close_idx + 6
+    }
+
+    out
+}
+
+fn is_known_robots_directive(name: str) -> bool {
+    name == "user-agent"
+        || name == "disallow"
+        || name == "allow"
+        || name == "sitemap"
+        || name == "crawl-delay"
+        || name == "host"
+        || name == "clean-param"
+        || name == "noindex"
+        || name == "request-rate"
+        || name == "visit-time"
+}
+
+fn strip_robots_comment(line: str) -> str {
+    match find_byte_from(line, '#', 0) {
+        .Some(idx) => slice_str(line, 0, idx)
+        .None => line.clone()
+    }
+}
+
+fn ua_product_token(ua: str) -> str {
+    let t = ua.trim()
+    let n = t.len()
+    let end = n
+    for i in 0..n {
+        let b = t.byte(i)
+        if b == '/' || is_ascii_space(b) {
+            end = i
+            break
+        }
+    }
+    ascii_lower(slice_str(t, 0, end))
+}
+
+fn ua_matches_agent(rule_agent: str, target_ua_lower: str, target_token: str) -> bool {
+    let ra = ascii_lower(rule_agent.trim())
+    if ra.is_empty() || ra == "*" {
+        return false
+    }
+    if target_ua_lower == ra || (!target_token.is_empty() && target_token == ra) {
+        return true
+    }
+    // RFC 9309 prefix matching on user-agent token
+    !target_token.is_empty() && target_token.starts_with(ra)
+}
+
+pub fn parse_robots_txt(robots: str, user_agent: str) -> RobotsPolicy {
+    let valid = true
+    let sitemaps: Vec<str> = []
+    let seen_sitemaps: Set<str> = Set.new<str>()
+
+    let target_ua_lower = ascii_lower(user_agent.trim())
+    let target_token = ua_product_token(user_agent)
+
+    let specific_disallowed: Vec<str> = []
+    let specific_allowed: Vec<str> = []
+    let wildcard_disallowed: Vec<str> = []
+    let wildcard_allowed: Vec<str> = []
+    let has_specific_group = false
+
+    let in_specific = false
+    let in_wildcard = false
+    let seen_rule_in_group = false
+
+    let lines = robots.lines()
+    for raw_line in lines {
+        // Strip UTF-8 BOM if present on first line
+        let line_no_bom = if raw_line.len() >= 3
+            && raw_line.byte(0) == 0xEF
+            && raw_line.byte(1) == 0xBB
+            && raw_line.byte(2) == 0xBF
+        {
+            slice_str(raw_line, 3, raw_line.len())
+        } else {
+            raw_line.clone()
+        }
+
+        let trimmed = strip_robots_comment(line_no_bom).trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.byte(0) == '<' {
+            valid = false
+            continue
+        }
+        let .Some(colon_idx) = find_byte_from(trimmed, ':', 0) else {
+            valid = false
+            continue
+        }
+
+        let directive = ascii_lower(slice_str(trimmed, 0, colon_idx).trim())
+        let value = slice_str(trimmed, colon_idx + 1, trimmed.len()).trim()
+
+        if !is_known_robots_directive(directive) {
+            valid = false
+            continue
+        }
+
+        if directive == "sitemap" {
+            if !value.is_empty() && !seen_sitemaps.contains(value) {
+                let _ = seen_sitemaps.insert(value.clone())
+                sitemaps.push(value)
+            }
+            continue
+        }
+
+        if directive == "user-agent" {
+            if seen_rule_in_group {
+                in_specific = false
+                in_wildcard = false
+                seen_rule_in_group = false
+            }
+            if value == "*" {
+                in_wildcard = true
+            } else if ua_matches_agent(value, target_ua_lower, target_token) {
+                in_specific = true
+                has_specific_group = true
+            }
+            continue
+        }
+
+        if directive == "disallow" {
+            seen_rule_in_group = true
+            if !value.is_empty() {
+                if in_specific {
+                    specific_disallowed.push(value.clone())
+                }
+                if in_wildcard {
+                    wildcard_disallowed.push(value)
+                }
+            }
+            continue
+        }
+
+        if directive == "allow" {
+            seen_rule_in_group = true
+            if !value.is_empty() {
+                if in_specific {
+                    specific_allowed.push(value.clone())
+                }
+                if in_wildcard {
+                    wildcard_allowed.push(value)
+                }
+            }
+            continue
+        }
+
+        // Other per-group directives (crawl-delay, noindex, etc.) also end the User-agent header block
+        seen_rule_in_group = true
+    }
+
+    if has_specific_group {
+        RobotsPolicy {
+            valid
+            sitemaps
+            disallowed: specific_disallowed
+            allowed: specific_allowed
+        }
+    } else {
+        RobotsPolicy {
+            valid
+            sitemaps
+            disallowed: wildcard_disallowed
+            allowed: wildcard_allowed
+        }
+    }
+}
+
+fn robots_pattern_matches(pattern: str, path: str) -> bool {
+    let pn = pattern.len()
+    let tn = path.len()
+    if pn == 0 {
+        return false
+    }
+
+    let anchor_end = pattern.byte(pn - 1) == '$'
+    let eff_pn = if anchor_end { pn - 1 } else { pn }
+
+    // Iterative wildcard matching (pattern prefix matches path, '*' matches 0+ chars)
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while pi < eff_pn {
+        if pattern.byte(pi) == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if ti < tn && pattern.byte(pi) == path.byte(ti) {
+            pi += 1
+            ti += 1
+        } else {
+            match star_pi {
+                .Some(sp) => {
+                    if star_ti < tn {
+                        star_ti += 1
+                        ti = star_ti
+                        pi = sp + 1
+                    } else {
+                        return false
+                    }
+                }
+                .None => return false
+            }
+        }
+    }
+
+    if anchor_end {
+        if ti == tn {
+            return true
+        }
+        // Backtrack on last '*' to try matching up to end of path
+        match star_pi {
+            .Some(sp) => {
+                let s_ti = star_ti
+                while s_ti < tn {
+                    s_ti += 1
+                    let r_pi = sp + 1
+                    let r_ti = s_ti
+                    let ok = true
+                    while r_pi < eff_pn {
+                        if pattern.byte(r_pi) == '*' {
+                            // Remaining wildcards: delegate simply via suffix check
+                            return robots_pattern_matches(slice_str(pattern, sp + 1, pn), slice_str(path, s_ti, tn))
+                        }
+                        if r_ti >= tn || pattern.byte(r_pi) != path.byte(r_ti) {
+                            ok = false
+                            break
+                        }
+                        r_pi += 1
+                        r_ti += 1
+                    }
+                    if ok && r_ti == tn {
+                        return true
+                    }
+                }
+                false
+            }
+            .None => false
+        }
+    } else {
+        true
+    }
+}
+
+pub fn is_path_allowed(policy: RobotsPolicy, path: str) -> bool {
+    let target_path = if path.starts_with("http://") || path.starts_with("https://") {
+        url_path_and_query(path)
+    } else if path.is_empty() {
+        "/"
+    } else {
+        path.clone()
+    }
+
+    let best_disallow: u64 = 0
+    let matched_disallow = false
+    for rule in policy.disallowed {
+        if robots_pattern_matches(rule, target_path) {
+            matched_disallow = true
+            if rule.len() > best_disallow {
+                best_disallow = rule.len()
+            }
+        }
+    }
+
+    if !matched_disallow {
+        return true
+    }
+
+    let best_allow: u64 = 0
+    let matched_allow = false
+    for rule in policy.allowed {
+        if robots_pattern_matches(rule, target_path) {
+            matched_allow = true
+            if rule.len() > best_allow {
+                best_allow = rule.len()
+            }
+        }
+    }
+
+    matched_allow && best_allow >= best_disallow
+}
+
+fn is_tag_name_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '-' || b == '_' || b == ':'
+}
+
+pub fn extract_internal_links(html: str, base_url: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if html.is_empty() || parse_absolute_url(base_url) is .None {
+        return out
+    }
+
+    let seen: Set<str> = Set.new<str>()
+    let n = html.len()
+    let i: u64 = 0
+
+    while i < n {
+        if html.byte(i) != '<' {
+            i += 1
+            continue
+        }
+
+        // Skip HTML comments <!-- ... -->
+        if i + 4 <= n && html.byte(i + 1) == '!' && html.byte(i + 2) == '-' && html.byte(i + 3) == '-' {
+            match find_substr_ci_from(html, "-->", i + 4) {
+                .Some(end_idx) => {
+                    i = end_idx + 3
+                    continue
+                }
+                .None => break
+            }
+        }
+
+        // Parse opening tag name
+        let name_start = i + 1
+        if name_start >= n || !is_ascii_alpha(html.byte(name_start)) {
+            i += 1
+            continue
+        }
+        let name_end = name_start
+        while name_end < n && is_tag_name_char(html.byte(name_end)) {
+            name_end += 1
+        }
+        let tag_name = ascii_lower(slice_str(html, name_start, name_end))
+
+        // Skip <script>...</script> and <style>...</style> blocks
+        if tag_name == "script" {
+            match find_substr_ci_from(html, "</script", name_end) {
+                .Some(end_idx) => {
+                    i = end_idx + 8
+                    continue
+                }
+                .None => break
+            }
+        }
+        if tag_name == "style" {
+            match find_substr_ci_from(html, "</style", name_end) {
+                .Some(end_idx) => {
+                    i = end_idx + 7
+                    continue
+                }
+                .None => break
+            }
+        }
+
+        let is_link_tag = tag_name == "a" || tag_name == "area"
+        let j = name_end
+
+        // Scan attributes until '>'
+        while j < n && html.byte(j) != '>' {
+            while j < n && (is_ascii_space(html.byte(j)) || html.byte(j) == '/') {
+                j += 1
+            }
+            if j >= n || html.byte(j) == '>' {
+                break
+            }
+
+            let attr_start = j
+            while j < n && !is_ascii_space(html.byte(j)) && html.byte(j) != '=' && html.byte(j) != '>' && html.byte(j) != '/' {
+                j += 1
+            }
+            let attr_name = slice_str(html, attr_start, j)
+
+            while j < n && is_ascii_space(html.byte(j)) {
+                j += 1
+            }
+
+            let attr_val = ""
+            let has_val = false
+            if j < n && html.byte(j) == '=' {
+                j += 1
+                while j < n && is_ascii_space(html.byte(j)) {
+                    j += 1
+                }
+                if j < n {
+                    let q = html.byte(j)
+                    if q == '"' || q == '\'' {
+                        j += 1
+                        let val_start = j
+                        while j < n && html.byte(j) != q {
+                            j += 1
+                        }
+                        attr_val = slice_str(html, val_start, j)
+                        has_val = true
+                        if j < n {
+                            j += 1
+                        }
+                    } else {
+                        let val_start = j
+                        while j < n && !is_ascii_space(html.byte(j)) && html.byte(j) != '>' {
+                            j += 1
+                        }
+                        attr_val = slice_str(html, val_start, j)
+                        has_val = true
+                    }
+                }
+            }
+
+            if is_link_tag && has_val && eq_ascii_ci(attr_name, "href") {
+                let decoded_href = unescape_xml_entities(attr_val)
+                if normalize_url(base_url, decoded_href) is .Some(norm) {
+                    if same_origin(base_url, norm) && !seen.contains(norm) {
+                        let _ = seen.insert(norm.clone())
+                        out.push(norm)
+                    }
+                }
+            }
+        }
+
+        i = if j < n { j + 1 } else { n }
+    }
+
+    out
+}

@@ -1,0 +1,181 @@
+namespace pharos_core
+
+fn sample_html_report() -> AuditReport {
+    AuditReport {
+        pharos_version: "0.1.0"
+        lighthouse_compat_version: "12.3.0"
+        requested_url: "https://example.com/?q=<script>alert(1)</script>"
+        final_url: "https://example.com/?q=<script>alert(1)</script>"
+        fetch_time_iso: "2026-12-29T01:00:00Z"
+        form_factor: .Desktop
+        categories: [
+            CategoryScore {
+                id: .Performance
+                title: "Performance"
+                score: 0.95
+                passed: 1
+                failed: 0
+                warnings: 0
+                not_applicable: 0
+            }
+            CategoryScore {
+                id: .Accessibility
+                title: "Accessibility"
+                score: 0.72
+                passed: 0
+                failed: 0
+                warnings: 1
+                not_applicable: 0
+            }
+            CategoryScore {
+                id: .BestPractices
+                title: "Best Practices"
+                score: 0.35
+                passed: 0
+                failed: 1
+                warnings: 0
+                not_applicable: 0
+            }
+            CategoryScore {
+                id: .Seo
+                title: "SEO"
+                score: 1.0
+                passed: 0
+                failed: 0
+                warnings: 0
+                not_applicable: 1
+            }
+        ]
+        audits: [
+            AuditResult {
+                id: "first-contentful-paint"
+                title: "First Contentful Paint"
+                description: "Marks the time at which the first text or image is painted."
+                category: .Performance
+                weight: 10
+                display_mode: .Numeric
+                outcome: .Scored { score: 0.95 }
+                numeric_value: 800.0
+                numeric_unit: "millisecond"
+                display_value: "0.8 s"
+                findings: []
+            }
+            AuditResult {
+                id: "color-contrast"
+                title: "Background and foreground colors do not have sufficient contrast"
+                description: "Low-contrast text is difficult to read."
+                category: .Accessibility
+                weight: 7
+                display_mode: .Binary
+                outcome: .Scored { score: 0.72 }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: "2 elements"
+                findings: [
+                    AuditFinding {
+                        label: "button.cta"
+                        detail: "<button onclick=\"evil()\">Buy & Save</button>"
+                        value: "3.1:1"
+                    }
+                ]
+            }
+            AuditResult {
+                id: "csp-xss"
+                title: "Ensure CSP is effective against XSS attacks"
+                description: "No CSP found in enforcement mode."
+                category: .BestPractices
+                weight: 5
+                display_mode: .Binary
+                outcome: .Scored { score: 0.0 }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: "No CSP"
+                findings: [
+                    AuditFinding {
+                        label: "header"
+                        detail: "<img src=x onerror=alert('xss')>"
+                        value: "missing"
+                    }
+                ]
+            }
+            AuditResult {
+                id: "hreflang"
+                title: "Document has a valid hreflang"
+                description: "hreflang links tell crawlers what language you are using."
+                category: .Seo
+                weight: 0
+                display_mode: .NotApplicable
+                outcome: .NotApplicable
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: ""
+                findings: []
+            }
+        ]
+        elapsed_ms: 142.3
+    }
+}
+
+test "escape_html neutralizes all XSS special characters" {
+    let raw = "<script>alert(\"x\" & 'y')</script>"
+    let escaped = escape_html(raw)
+    assert escaped == "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;"
+    assert !escaped.contains("<script>")
+}
+
+test "render_html_report includes SVG gauges, Lighthouse colors, dark/light CSS, and escapes XSS" {
+    let html = render_html_report(sample_html_report())
+
+    assert html.starts_with("<!DOCTYPE html>")
+    assert html.contains("</html>")
+    assert html.contains("prefers-color-scheme:dark")
+    assert html.contains("theme-toggle")
+    assert html.contains("Desktop")
+    assert html.contains("142.3 ms")
+
+    // Lighthouse color bands: green >=90, amber 50-89, red <50
+    assert html.contains("#0cce6b")
+    assert html.contains("#ffa400")
+    assert html.contains("#ff4e42")
+
+    // SVG circular gauge arcs
+    assert html.contains("<svg class=\"gauge\"")
+    assert html.contains("stroke-dasharray=\"326.73\"")
+
+    // Zero external CDN resources
+    assert !html.contains("https://cdn")
+    assert !html.contains("fonts.googleapis.com")
+    assert !html.contains("unpkg.com")
+
+    // XSS payloads must be escaped everywhere
+    assert !html.contains("<script>alert(1)</script>")
+    assert !html.contains("<button onclick=\"evil()\">")
+    assert !html.contains("<img src=x onerror=alert('xss')>")
+    assert html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert html.contains("&lt;img src=x onerror=alert(&#39;xss&#39;)&gt;")
+
+    // Findings table & filter buttons present
+    assert html.contains("<table class=\"findings\">")
+    assert html.contains("data-filter=\"failed\"")
+    assert html.contains("data-filter=\"warning\"")
+    assert html.contains("data-filter=\"passed\"")
+    assert html.contains("data-filter=\"na\"")
+}
+
+test "render_html_report neutralizes javascript: URLs in header" {
+    let r = sample_html_report()
+    let unsafe_r = AuditReport {
+        pharos_version: r.pharos_version
+        lighthouse_compat_version: r.lighthouse_compat_version
+        requested_url: "javascript:alert(1)"
+        final_url: "javascript:alert(1)"
+        fetch_time_iso: r.fetch_time_iso
+        form_factor: r.form_factor
+        categories: r.categories
+        audits: r.audits
+        elapsed_ms: r.elapsed_ms
+    }
+    let html = render_html_report(unsafe_r)
+    assert !html.contains("href=\"javascript:")
+    assert html.contains("<span>javascript:alert(1)</span>")
+}

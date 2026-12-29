@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "defaultFormFactor": "mobile",
+  "parityGateMaxDelta": 3,
+  "sites": [
+    {
+      "id": "example-com",
+      "name": "Example Domain",
+      "url": "https://example.com",
+      "category": "minimal-static",
+      "formFactor": "mobile",
+      "notes": "Baseline ultra-minimal static HTML document."
+    },
+    {
+      "id": "info-cern",
+      "name": "CERN First Website",
+      "url": "https://info.cern.ch",
+      "category": "legacy-static",
+      "formFactor": "mobile",
+      "notes": "Classic minimal HTML lacking modern viewport/meta tags."
+    },
+    {
+      "id": "hacker-news",
+      "name": "Hacker News",
+      "url": "https://news.ycombinator.com",
+      "category": "community-news",
+      "formFactor": "mobile",
+      "notes": "Table-based high-link-density news front page."
+    },
+    {
+      "id": "wikipedia-lighthouse",
+      "name": "Wikipedia (Lighthouse)",
+      "url": "https://en.wikipedia.org/wiki/Lighthouse",
+      "category": "encyclopedia",
+      "formFactor": "mobile",
+      "notes": "Large content-heavy article with images, tables, and references."
+    },
+    {
+      "id": "mdn-home",
+      "name": "MDN Web Docs",
+      "url": "https://developer.mozilla.org/en-US/",
+      "category": "documentation",
+      "formFactor": "mobile",
+      "notes": "Modern documentation portal with rich navigation and search."
+    },
+    {
+      "id": "github-blood",
+      "name": "GitHub (anomalyco/blood)",
+      "url": "https://github.com/anomalyco/blood",
+      "category": "web-app",
+      "formFactor": "mobile",
+      "notes": "Complex interactive web application with JS bundles and CSP."
+    },
+    {
+      "id": "nextjs-org",
+      "name": "Next.js",
+      "url": "https://nextjs.org",
+      "category": "spa-marketing",
+      "formFactor": "mobile",
+      "notes": "Heavy modern React/Next.js marketing & showcase site."
+    },
+    {
+      "id": "rust-lang",
+      "name": "Rust Language",
+      "url": "https://rust-lang.org",
+      "category": "lang-portal",
+      "formFactor": "mobile",
+      "notes": "Clean responsive static landing page with web fonts and SVGs."
+    },
+    {
+      "id": "go-dev",
+      "name": "Go Dev",
+      "url": "https://go.dev",
+      "category": "lang-portal",
+      "formFactor": "mobile",
+      "notes": "Modern responsive portal with interactive playground preview."
+    },
+    {
+      "id": "sqlite-org",
+      "name": "SQLite",
+      "url": "https://sqlite.org",
+      "category": "classic-docs",
+      "formFactor": "mobile",
+      "notes": "Fast hand-authored technical documentation homepage."
+    },
+    {
+      "id": "httpbin-html",
+      "name": "httpbin HTML",
+      "url": "https://httpbin.org/html",
+      "category": "http-fixture",
+      "formFactor": "mobile",
+      "notes": "Bare HTML fixture (Moby Dick excerpt) with minimal metadata."
+    },
+    {
+      "id": "web-dev",
+      "name": "web.dev",
+      "url": "https://web.dev",
+      "category": "web-perf-docs",
+      "formFactor": "mobile",
+      "notes": "Performance-focused engineering site with structured data and media."
+    }
+  ]
+}

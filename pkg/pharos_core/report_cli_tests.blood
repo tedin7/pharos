@@ -1,0 +1,224 @@
+namespace pharos_core
+
+fn make_cli_report(
+    url: str,
+    perf: f64,
+    a11y: f64,
+    bp: f64,
+    seo: f64,
+    lcp_score: f64,
+    lcp_disp: str,
+    meta_score: f64
+) -> AuditReport {
+    AuditReport {
+        pharos_version: "0.1.0"
+        lighthouse_compat_version: "12.3.0"
+        requested_url: url.clone()
+        final_url: url.clone()
+        fetch_time_iso: "2026-12-29T00:00:00Z"
+        form_factor: .Mobile
+        categories: [
+            CategoryScore {
+                id: .Performance
+                title: "Performance"
+                score: perf
+                passed: 1
+                failed: 0
+                warnings: 1
+                not_applicable: 0
+            }
+            CategoryScore {
+                id: .Accessibility
+                title: "Accessibility"
+                score: a11y
+                passed: 1
+                failed: 0
+                warnings: 0
+                not_applicable: 0
+            }
+            CategoryScore {
+                id: .BestPractices
+                title: "Best Practices"
+                score: bp
+                passed: 1
+                failed: 0
+                warnings: 0
+                not_applicable: 0
+            }
+            CategoryScore {
+                id: .Seo
+                title: "SEO"
+                score: seo
+                passed: 0
+                failed: 1
+                warnings: 0
+                not_applicable: 0
+            }
+        ]
+        audits: [
+            AuditResult {
+                id: "first-contentful-paint"
+                title: "First Contentful Paint"
+                description: "FCP"
+                category: .Performance
+                weight: 10
+                display_mode: .Numeric
+                outcome: .Scored { score: 0.94 }
+                numeric_value: 1100.0
+                numeric_unit: "millisecond"
+                display_value: "1.1 s"
+                findings: []
+            }
+            AuditResult {
+                id: "largest-contentful-paint"
+                title: "Largest Contentful Paint"
+                description: "LCP"
+                category: .Performance
+                weight: 25
+                display_mode: .Numeric
+                outcome: .Scored { score: lcp_score }
+                numeric_value: 2800.0
+                numeric_unit: "millisecond"
+                display_value: lcp_disp.clone()
+                findings: []
+            }
+            AuditResult {
+                id: "cumulative-layout-shift"
+                title: "Cumulative Layout Shift"
+                description: "CLS"
+                category: .Performance
+                weight: 25
+                display_mode: .Numeric
+                outcome: .Scored { score: 0.99 }
+                numeric_value: 0.02
+                numeric_unit: "unitless"
+                display_value: "0.02"
+                findings: []
+            }
+            AuditResult {
+                id: "meta-description"
+                title: "Document has a meta description"
+                description: "Meta description"
+                category: .Seo
+                weight: 10
+                display_mode: .Binary
+                outcome: .Scored { score: meta_score }
+                numeric_value: 0.0
+                numeric_unit: ""
+                display_value: if meta_score < 0.5 { "Missing | empty" } else { "Present" }
+                findings: []
+            }
+        ]
+        elapsed_ms: 215.4
+    }
+}
+
+fn contains_esc_byte(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == 27 {
+            return true
+        }
+    }
+    false
+}
+
+test "render_cli_summary respects use_color flag and includes categories, CWV, and failing audits" {
+    let r = make_cli_report("https://pharos.dev", 0.86, 0.96, 1.0, 0.40, 0.72, "2.8 s", 0.0)
+
+    let plain = render_cli_summary(r, false)
+    assert !contains_esc_byte(plain)
+    assert plain.contains("https://pharos.dev")
+    assert plain.contains("Performance")
+    assert plain.contains("Accessibility")
+    assert plain.contains("Best Practices")
+    assert plain.contains("SEO")
+    assert plain.contains("Core Web Vitals")
+    assert plain.contains("Largest Contentful Paint")
+    assert plain.contains("2.8 s")
+    assert plain.contains("Top Failing Audits")
+    assert plain.contains("meta-description")
+
+    let colored = render_cli_summary(r, true)
+    assert contains_esc_byte(colored)
+    assert colored.contains("Performance")
+}
+
+test "render_markdown renders valid Markdown tables and escapes pipe characters" {
+    let r = make_cli_report("https://pharos.dev", 0.92, 0.80, 1.0, 0.40, 0.88, "2.1 s", 0.0)
+    let md = render_markdown(r)
+
+    assert md.contains("# Pharos Audit Report")
+    assert md.contains("## Category Scores")
+    assert md.contains("| Performance | **92** | PASS |")
+    assert md.contains("| Accessibility | **80** | WARN |")
+    assert md.contains("| SEO | **40** | FAIL |")
+    assert md.contains("## Core Web Vitals")
+    assert md.contains("## Issues & Opportunities")
+    assert md.contains("Missing \\| empty")
+}
+
+test "compare_reports detects regressions and improvements with 0.01 threshold" {
+    let baseline = make_cli_report("https://staging.pharos.dev", 0.92, 0.90, 1.0, 0.50, 0.90, "1.8 s", 0.0)
+    let current = make_cli_report("https://pr-42.pharos.dev", 0.80, 0.90, 1.0, 0.95, 0.65, "3.4 s", 1.0)
+
+    let diff = compare_reports(baseline, current)
+    assert diff.baseline_url == "https://staging.pharos.dev"
+    assert diff.current_url == "https://pr-42.pharos.dev"
+    assert diff.category_deltas.len() == 4
+
+    // Performance dropped -0.12, SEO improved +0.45
+    assert diff.category_deltas[0].category == .Performance
+    assert (diff.category_deltas[0].delta + 0.12).abs() < 0.0001
+    assert diff.category_deltas[3].category == .Seo
+    assert (diff.category_deltas[3].delta - 0.45).abs() < 0.0001
+
+    // LCP regressed (0.90 -> 0.65), meta-description improved (0.0 -> 1.0)
+    assert diff.regressions.len() == 1
+    assert diff.regressions[0].audit_id == "largest-contentful-paint"
+    assert diff.regressions[0].baseline_display == "1.8 s"
+    assert diff.regressions[0].current_display == "3.4 s"
+
+    assert diff.improvements.len() == 1
+    assert diff.improvements[0].audit_id == "meta-description"
+
+    let pr_md = render_regression_markdown(diff)
+    assert pr_md.contains("## Pharos Performance & Quality Diff")
+    assert pr_md.contains("🔴 ▼ -12")
+    assert pr_md.contains("🟢 ▲ +45")
+    assert pr_md.contains("⚪ 0")
+    assert pr_md.contains("### Top Regressions")
+    assert pr_md.contains("`largest-contentful-paint`")
+    assert pr_md.contains("1.8 s -> 3.4 s")
+    assert pr_md.contains("### Top Improvements")
+    assert pr_md.contains("`meta-description`")
+}
+
+test "compare_reports ignores noise within 0.01 threshold" {
+    let baseline = make_cli_report("https://a.test", 0.90, 0.90, 0.90, 0.90, 0.800, "2.0 s", 1.0)
+    let current = make_cli_report("https://b.test", 0.90, 0.90, 0.90, 0.90, 0.795, "2.02 s", 1.0)
+
+    let diff = compare_reports(baseline, current)
+    assert diff.regressions.len() == 0
+    assert diff.improvements.len() == 0
+
+    let pr_md = render_regression_markdown(diff)
+    assert pr_md.contains("No regressions detected.")
+}
+
+test "compare_reports works seamlessly after LHR JSON roundtrip" {
+    let base_orig = make_cli_report("https://prod.pharos.dev", 0.95, 0.92, 1.0, 0.90, 0.95, "1.2 s", 1.0)
+    let cur_orig = make_cli_report("https://canary.pharos.dev", 0.70, 0.92, 1.0, 0.50, 0.40, "4.5 s", 0.0)
+
+    let base_lhr = encode_lhr_json(base_orig)
+    let cur_lhr = encode_lhr_json(cur_orig)
+    let base_parsed = parse_lhr_summary(base_lhr)?
+    let cur_parsed = parse_lhr_summary(cur_lhr)?
+
+    let diff = compare_reports(base_parsed, cur_parsed)
+    assert diff.regressions.len() == 2
+    // Largest drop first: meta-description (-1.0) before LCP (-0.55)
+    assert diff.regressions[0].audit_id == "meta-description"
+    assert diff.regressions[1].audit_id == "largest-contentful-paint"
+    assert diff.improvements.len() == 0
+}

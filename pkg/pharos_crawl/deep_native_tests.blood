@@ -1,0 +1,623 @@
+namespace pharos_crawl
+
+fn push_be_u16(mut buf: Vec<u8>, v: u64) {
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push((v & 0xFF).to_u8())
+}
+
+fn push_le_u16(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+}
+
+fn push_le_u24(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+}
+
+fn push_be_u32(mut buf: Vec<u8>, v: u64) {
+    buf.push(((v >> 24) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push((v & 0xFF).to_u8())
+}
+
+fn push_le_u32(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 24) & 0xFF).to_u8())
+}
+
+fn build_png_header(width: u64, height: u64) -> Vec<u8> {
+    let b: Vec<u8> = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D,
+        0x49, 0x48, 0x44, 0x52,
+    ]
+    push_be_u32(mut b, width)
+    push_be_u32(mut b, height)
+    b.push(8)
+    b.push(2)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b
+}
+
+fn build_gif_header(version_char: u8, width: u64, height: u64) -> Vec<u8> {
+    let b: Vec<u8> = ['G', 'I', 'F', '8', version_char, 'a']
+    push_le_u16(mut b, width)
+    push_le_u16(mut b, height)
+    b.push(0xF7)
+    b.push(0x00)
+    b.push(0x00)
+    b
+}
+
+fn build_jpeg_header(sof_marker: u8, width: u64, height: u64) -> Vec<u8> {
+    let b: Vec<u8> = [
+        // SOI
+        0xFF, 0xD8,
+        // APP0 segment (length 16 = 2 len bytes + 14 payload bytes)
+        0xFF, 0xE0, 0x00, 0x10,
+        'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        // APP1 segment (length 6 = 2 len bytes + 4 payload bytes)
+        0xFF, 0xE1, 0x00, 0x06, 'E', 'x', 'i', 'f',
+        // SOF0 / SOF2 segment (length 11 = 2 len + 1 prec + 2 h + 2 w + 4 comps)
+        0xFF, sof_marker, 0x00, 0x0B, 0x08,
+    ]
+    push_be_u16(mut b, height)
+    push_be_u16(mut b, width)
+    b.push(1)
+    b.push(1)
+    b.push(0x11)
+    b.push(0)
+    b
+}
+
+fn build_webp_vp8_header(width: u64, height: u64) -> Vec<u8> {
+    let b: Vec<u8> = ['R', 'I', 'F', 'F']
+    push_le_u32(mut b, 40)
+    b.push('W')
+    b.push('E')
+    b.push('B')
+    b.push('P')
+    b.push('V')
+    b.push('P')
+    b.push('8')
+    b.push(' ')
+    push_le_u32(mut b, 20)
+    // 3-byte frame tag + 3-byte keyframe start code
+    b.push(0x10)
+    b.push(0x00)
+    b.push(0x00)
+    b.push(0x9D)
+    b.push(0x01)
+    b.push(0x2A)
+    push_le_u16(mut b, width)
+    push_le_u16(mut b, height)
+    b
+}
+
+fn build_webp_vp8l_header(width: u64, height: u64) -> Vec<u8> {
+    let b: Vec<u8> = ['R', 'I', 'F', 'F']
+    push_le_u32(mut b, 30)
+    b.push('W')
+    b.push('E')
+    b.push('B')
+    b.push('P')
+    b.push('V')
+    b.push('P')
+    b.push('8')
+    b.push('L')
+    push_le_u32(mut b, 12)
+    b.push(0x2F)
+    let packed = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14)
+    push_le_u32(mut b, packed)
+    b
+}
+
+fn build_webp_vp8x_header(width: u64, height: u64) -> Vec<u8> {
+    let b: Vec<u8> = ['R', 'I', 'F', 'F']
+    push_le_u32(mut b, 30)
+    b.push('W')
+    b.push('E')
+    b.push('B')
+    b.push('P')
+    b.push('V')
+    b.push('P')
+    b.push('8')
+    b.push('X')
+    push_le_u32(mut b, 10)
+    // Flags + 3 reserved bytes
+    b.push(0x10)
+    b.push(0x00)
+    b.push(0x00)
+    b.push(0x00)
+    push_le_u24(mut b, width - 1)
+    push_le_u24(mut b, height - 1)
+    b
+}
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+fn join_parts(parts: [str]) -> str {
+    let out = ""
+    for p in parts {
+        out.push(p)
+    }
+    out
+}
+
+// ============================================================================
+// Subresource extraction tests
+// ============================================================================
+
+test "extract_subresources classifies stylesheets, scripts, and images with render-blocking rules" {
+    let html = join_parts([
+        "<!doctype html><html><head>"
+        "<link rel='stylesheet' href='/css/main.css'>"
+        "<link rel='stylesheet' href='/css/print.css' media='print'>"
+        "<link rel='stylesheet' href='/css/off.css' disabled>"
+        "<link rel='alternate stylesheet' href='/css/alt.css'>"
+        "<script src='/js/blocking.js'></script>"
+        "<script src='/js/async.js' async></script>"
+        "<script src='/js/defer.js' defer></script>"
+        "<script src='/js/mod.js' type='module'></script>"
+        "<script type='application/ld+json' src='/data.json'></script>"
+        "</head><body>"
+        "<script src='/js/body.js'></script>"
+        "<img src='/img/hero.png' width='800' height='450'>"
+        "<img src='data:image/png;base64,iVBORw0KGgo='>"
+        "<img src='https://cdn.example.org/banner.webp'>"
+        "</body></html>"
+    ])
+
+    let subs = extract_subresources(html, "https://example.com/page/", 20)
+    assert(subs.len() == 10)
+
+    assert(subs[0].url == "https://example.com/css/main.css")
+    assert(subs[0].kind == "stylesheet")
+    assert(subs[0].is_render_blocking)
+
+    assert(subs[1].url == "https://example.com/css/print.css")
+    assert(subs[1].kind == "stylesheet")
+    assert(!subs[1].is_render_blocking)
+
+    assert(subs[2].url == "https://example.com/css/off.css")
+    assert(subs[2].kind == "stylesheet")
+    assert(!subs[2].is_render_blocking)
+
+    assert(subs[3].url == "https://example.com/js/blocking.js")
+    assert(subs[3].kind == "script")
+    assert(subs[3].is_render_blocking)
+
+    assert(subs[4].url == "https://example.com/js/async.js")
+    assert(subs[4].kind == "script")
+    assert(!subs[4].is_render_blocking)
+
+    assert(subs[5].url == "https://example.com/js/defer.js")
+    assert(subs[5].kind == "script")
+    assert(!subs[5].is_render_blocking)
+
+    assert(subs[6].url == "https://example.com/js/mod.js")
+    assert(subs[6].kind == "script")
+    assert(!subs[6].is_render_blocking)
+
+    assert(subs[7].url == "https://example.com/js/body.js")
+    assert(subs[7].kind == "script")
+    assert(!subs[7].is_render_blocking)
+
+    assert(subs[8].url == "https://example.com/img/hero.png")
+    assert(subs[8].kind == "image")
+    assert(!subs[8].is_render_blocking)
+
+    assert(subs[9].url == "https://cdn.example.org/banner.webp")
+    assert(subs[9].kind == "image")
+    assert(!subs[9].is_render_blocking)
+}
+
+test "extract_subresources deduplicates, skips comments and inline scripts, and enforces max_items" {
+    let html = join_parts([
+        "<html><head>"
+        "<!-- <link rel='stylesheet' href='/commented.css'> -->"
+        "<style>/* <img src='/inside-style.png'> */</style>"
+        "<script>var x = \"<img src='/inside-script.png'>\";</script>"
+        "<link rel='stylesheet' href='/app.css'>"
+        "<link rel='stylesheet' href='https://example.com/app.css#v1'>"
+        "<link rel='stylesheet' href='./app.css'>"
+        "</head><body>"
+        "<img src='/a.png?x=1&amp;y=2'>"
+        "<img src='/b.png'>"
+        "<img src='/c.png'>"
+        "</body></html>"
+    ])
+
+    let all = extract_subresources(html, "https://example.com/", 20)
+    assert(all.len() == 4)
+    assert(all[0].url == "https://example.com/app.css")
+    assert(all[1].url == "https://example.com/a.png?x=1&y=2")
+    assert(all[2].url == "https://example.com/b.png")
+    assert(all[3].url == "https://example.com/c.png")
+
+    let capped = extract_subresources(html, "https://example.com/", 2)
+    assert(capped.len() == 2)
+    assert(capped[0].url == "https://example.com/app.css")
+    assert(capped[1].url == "https://example.com/a.png?x=1&y=2")
+}
+
+// ============================================================================
+// Binary image header dimension probing tests
+// ============================================================================
+
+test "probe_image_dimensions decodes PNG binary header" {
+    let png = build_png_header(1280, 720)
+    let info = probe_image_dimensions(png.view_of())
+    assert(info is .Some)
+    if info is .Some(img) {
+        assert(img.format == "png")
+        assert(img.width == 1280)
+        assert(img.height == 720)
+    }
+}
+
+test "probe_image_dimensions decodes GIF87a and GIF89a headers" {
+    let gif89 = build_gif_header('9', 320, 240)
+    let info1 = probe_image_dimensions(gif89.view_of())
+    assert(info1 is .Some)
+    if info1 is .Some(img) {
+        assert(img.format == "gif")
+        assert(img.width == 320)
+        assert(img.height == 240)
+    }
+
+    let gif87 = build_gif_header('7', 64, 48)
+    let info2 = probe_image_dimensions(gif87.view_of())
+    assert(info2 is .Some)
+    if info2 is .Some(img) {
+        assert(img.format == "gif")
+        assert(img.width == 64)
+        assert(img.height == 48)
+    }
+}
+
+test "probe_image_dimensions decodes baseline SOF0 and progressive SOF2 JPEG headers" {
+    let jpg0 = build_jpeg_header(0xC0, 1920, 1080)
+    let info0 = probe_image_dimensions(jpg0.view_of())
+    assert(info0 is .Some)
+    if info0 is .Some(img) {
+        assert(img.format == "jpeg")
+        assert(img.width == 1920)
+        assert(img.height == 1080)
+    }
+
+    let jpg2 = build_jpeg_header(0xC2, 800, 600)
+    let info2 = probe_image_dimensions(jpg2.view_of())
+    assert(info2 is .Some)
+    if info2 is .Some(img) {
+        assert(img.format == "jpeg")
+        assert(img.width == 800)
+        assert(img.height == 600)
+    }
+}
+
+test "probe_image_dimensions decodes WebP VP8, VP8L, and VP8X chunks" {
+    let vp8 = build_webp_vp8_header(640, 480)
+    let i1 = probe_image_dimensions(vp8.view_of())
+    assert(i1 is .Some)
+    if i1 is .Some(img) {
+        assert(img.format == "webp")
+        assert(img.width == 640)
+        assert(img.height == 480)
+    }
+
+    let vp8l = build_webp_vp8l_header(512, 256)
+    let i2 = probe_image_dimensions(vp8l.view_of())
+    assert(i2 is .Some)
+    if i2 is .Some(img) {
+        assert(img.format == "webp")
+        assert(img.width == 512)
+        assert(img.height == 256)
+    }
+
+    let vp8x = build_webp_vp8x_header(1600, 900)
+    let i3 = probe_image_dimensions(vp8x.view_of())
+    assert(i3 is .Some)
+    if i3 is .Some(img) {
+        assert(img.format == "webp")
+        assert(img.width == 1600)
+        assert(img.height == 900)
+    }
+}
+
+test "probe_image_dimensions decodes SVG width/height and viewBox fallback and rejects garbage" {
+    let svg1 = str_to_bytes("<svg xmlns='http://www.w3.org/2000/svg' width='240px' height='120'><rect/></svg>")
+    let i1 = probe_image_dimensions(svg1.view_of())
+    assert(i1 is .Some)
+    if i1 is .Some(img) {
+        assert(img.format == "svg")
+        assert(img.width == 240)
+        assert(img.height == 120)
+    }
+
+    let svg2 = str_to_bytes("<?xml version='1.0'?><svg width='100%' viewBox='0 0 800 400'></svg>")
+    let i2 = probe_image_dimensions(svg2.view_of())
+    assert(i2 is .Some)
+    if i2 is .Some(img) {
+        assert(img.format == "svg")
+        assert(img.width == 800)
+        assert(img.height == 400)
+    }
+
+    let empty_bytes: Vec<u8> = []
+    assert(probe_image_dimensions(empty_bytes.view_of()) is .None)
+
+    let garbage: Vec<u8> = [0x01, 0x02, 0x03, 0x04, 0x05]
+    assert(probe_image_dimensions(garbage.view_of()) is .None)
+}
+
+// ============================================================================
+// Cache-Control header parser tests
+// ============================================================================
+
+test "parse_cache_max_age_headers parses max-age, s-maxage, no-store, no-cache, and absent" {
+    let h1: Vec<pharos_core.HeaderEntry> = [
+        pharos_core.HeaderEntry { name: "Cache-Control", value: "public, max-age=31536000, immutable" }
+    ]
+    assert(parse_cache_max_age_headers(h1) == 31536000)
+
+    let h2: Vec<pharos_core.HeaderEntry> = [
+        pharos_core.HeaderEntry { name: "cache-control", value: "public, s-maxage=86400" }
+    ]
+    assert(parse_cache_max_age_headers(h2) == 86400)
+
+    let h3: Vec<pharos_core.HeaderEntry> = [
+        pharos_core.HeaderEntry { name: "Cache-Control", value: "no-store, max-age=3600" }
+    ]
+    assert(parse_cache_max_age_headers(h3) == 0)
+
+    let h4: Vec<pharos_core.HeaderEntry> = [
+        pharos_core.HeaderEntry { name: "Cache-Control", value: "private, no-cache" }
+    ]
+    assert(parse_cache_max_age_headers(h4) == 0)
+
+    let h5: Vec<pharos_core.HeaderEntry> = [
+        pharos_core.HeaderEntry { name: "Content-Type", value: "text/html" }
+    ]
+    assert(parse_cache_max_age_headers(h5) == -1)
+
+    let h6: Vec<pharos_core.HeaderEntry> = [
+        pharos_core.HeaderEntry { name: "CACHE-CONTROL", value: "MAX-AGE=\"600\"" }
+    ]
+    assert(parse_cache_max_age_headers(h6) == 600)
+}
+
+// ============================================================================
+// CSS / JS analysis & offline deep-native snapshot integration tests
+// ============================================================================
+
+test "CSS and JS analyzers detect missing font-display and unminified bytes" {
+    let css = join_parts([
+        "@font-face { font-family: A; src: url(a.woff2); font-display: swap; }\n"
+        "@font-face { font-family: B; src: url(b.woff2); }\n"
+        "@font-face { font-family: C; src: url(c.woff2); }\n"
+    ])
+    assert(count_css_font_face_without_display(css) == 2)
+
+    let bloated_css = join_parts([
+        "/* Header stylesheet comment with lots of extra documentation text */\n"
+        "body {\n    color: #111111;\n    background-color: #ffffff;\n    margin: 0;\n    padding: 0;\n}\n"
+    ])
+    assert(estimate_unminified_css_bytes(bloated_css) > 70)
+
+    let bloated_js = join_parts([
+        "// Module banner comment explaining everything in detail\n"
+        "function greet(name) {\n    const msg = \"hello   world\";\n    return msg + name;\n}\n"
+    ])
+    assert(estimate_unminified_js_bytes(bloated_js) > 55)
+}
+
+test "build_deep_native_snapshot populates requests, images, trace, robots and runs full pharos_core audit" {
+    let html = join_parts([
+        "<!doctype html><html lang='en'><head>"
+        "<meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<meta name='description' content='Fast native audited page'>"
+        "<title>Pharos Native Test</title>"
+        "<link rel='stylesheet' href='/assets/app.css'>"
+        "<script src='https://cdn.thirdparty.test/analytics.js' defer></script>"
+        "</head><body><main><h1>Hello Pharos</h1>"
+        "<img src='/img/hero.png' alt='Hero' width='640' height='360'>"
+        "</main></body></html>"
+    ])
+
+    let doc_resp = RawHttpResponse {
+        status_code: 200
+        final_url: "https://example.com/"
+        headers: [
+            pharos_core.HeaderEntry { name: "Content-Type", value: "text/html; charset=utf-8" }
+            pharos_core.HeaderEntry { name: "Cache-Control", value: "public, max-age=300" }
+            pharos_core.HeaderEntry { name: "Content-Encoding", value: "gzip" }
+        ]
+        body_bytes: str_to_bytes(html)
+        content_encoding: "gzip"
+        elapsed_ms: 48.0
+        ttfb_ms: 32.0
+        redirect_count: 0
+        ok: true
+    }
+
+    let css_body = join_parts([
+        "@font-face { font-family: HeroFont; src: url(/hero.woff2); }\n"
+        "/* Large unminified stylesheet comment block */\n"
+        "body {\n    color: #111111;\n    background-color: #ffffff;\n}\n"
+    ])
+
+    let js_body = "// Analytics script\nfunction track() {\n    console.log('ok');\n}\n"
+    let png_bytes = build_png_header(1280, 720)
+
+    let subs: Vec<FetchedSubresource> = [
+        FetchedSubresource {
+            spec: SubresourceRef {
+                url: "https://example.com/assets/app.css"
+                kind: "stylesheet"
+                is_render_blocking: true
+            }
+            response: RawHttpResponse {
+                status_code: 200
+                final_url: "https://example.com/assets/app.css"
+                headers: [
+                    pharos_core.HeaderEntry { name: "Content-Type", value: "text/css" }
+                    pharos_core.HeaderEntry { name: "Cache-Control", value: "public, max-age=31536000" }
+                    pharos_core.HeaderEntry { name: "Content-Encoding", value: "br" }
+                ]
+                body_bytes: str_to_bytes(css_body)
+                content_encoding: "br"
+                elapsed_ms: 25.0
+                ttfb_ms: 14.0
+                redirect_count: 0
+                ok: true
+            }
+            wire_bytes: 96
+            start_ms: 48.0
+            response_start_ms: 62.0
+            end_ms: 73.0
+        }
+        FetchedSubresource {
+            spec: SubresourceRef {
+                url: "https://cdn.thirdparty.test/analytics.js"
+                kind: "script"
+                is_render_blocking: false
+            }
+            response: RawHttpResponse {
+                status_code: 200
+                final_url: "https://cdn.thirdparty.test/analytics.js"
+                headers: [
+                    pharos_core.HeaderEntry { name: "Content-Type", value: "application/javascript" }
+                    pharos_core.HeaderEntry { name: "Cache-Control", value: "public, max-age=600" }
+                ]
+                body_bytes: str_to_bytes(js_body)
+                content_encoding: ""
+                elapsed_ms: 40.0
+                ttfb_ms: 20.0
+                redirect_count: 0
+                ok: true
+            }
+            wire_bytes: 68
+            start_ms: 48.0
+            response_start_ms: 68.0
+            end_ms: 88.0
+        }
+        FetchedSubresource {
+            spec: SubresourceRef {
+                url: "https://example.com/img/hero.png"
+                kind: "image"
+                is_render_blocking: false
+            }
+            response: RawHttpResponse {
+                status_code: 200
+                final_url: "https://example.com/img/hero.png"
+                headers: [
+                    pharos_core.HeaderEntry { name: "Content-Type", value: "image/png" }
+                    pharos_core.HeaderEntry { name: "Cache-Control", value: "public, max-age=86400" }
+                ]
+                body_bytes: png_bytes
+                content_encoding: ""
+                elapsed_ms: 60.0
+                ttfb_ms: 18.0
+                redirect_count: 0
+                ok: true
+            }
+            wire_bytes: 42000
+            start_ms: 48.0
+            response_start_ms: 66.0
+            end_ms: 108.0
+        }
+    ]
+
+    let snap = build_deep_native_snapshot(
+        "https://example.com/",
+        .Mobile,
+        .Simulated,
+        doc_resp,
+        350,
+        subs,
+        .Some("User-agent: *\nAllow: /\n"),
+    )
+
+    assert(snap.status_code == 200)
+    assert(snap.has_robots_txt)
+    assert(snap.robots_txt_valid)
+    assert(snap.requests.len() == 4)
+
+    // Document request
+    assert(snap.requests[0].resource_type == "Document")
+    assert(snap.requests[0].content_encoding == "gzip")
+    assert(snap.requests[0].cache_max_age_sec == 300)
+    assert(snap.requests[0].transfer_bytes == 350)
+
+    // Blocking stylesheet
+    assert(snap.requests[1].resource_type == "Stylesheet")
+    assert(snap.requests[1].is_render_blocking)
+    assert(!snap.requests[1].is_third_party)
+    assert(snap.requests[1].content_encoding == "br")
+    assert(snap.requests[1].cache_max_age_sec == 31536000)
+
+    // Third-party script
+    assert(snap.requests[2].resource_type == "Script")
+    assert(!snap.requests[2].is_render_blocking)
+    assert(snap.requests[2].is_third_party)
+    assert(snap.requests[2].cache_max_age_sec == 600)
+
+    // Probed PNG image enriched into dom.images
+    assert(snap.dom.images.len() == 1)
+    assert(snap.dom.images[0].natural_width == 1280)
+    assert(snap.dom.images[0].natural_height == 720)
+    assert(snap.dom.images[0].displayed_width == 640)
+    assert(snap.dom.images[0].displayed_height == 360)
+    assert(snap.dom.images[0].format == "png")
+    assert(snap.dom.images[0].transfer_bytes == 42000)
+
+    // External CSS @font-face & unminified metrics
+    assert(snap.dom.font_face_without_display == 1)
+    assert(snap.dom.unminified_inline_css_bytes > 40)
+
+    // Observed trace timings
+    assert(snap.trace.has_trace)
+    assert(snap.trace.ttfb_ms == 32.0)
+    assert(snap.trace.fcp_ms == 73.0)
+    assert(snap.trace.lcp_ms == 108.0)
+    assert(snap.trace.lcp_url == "https://example.com/img/hero.png")
+
+    // End-to-end Lighthouse audit with Lantern simulation
+    let report = pharos_core.run_audit(snap, pharos_core.default_config())
+    assert(report.categories.len() == 4)
+    for cat in report.categories {
+        assert(cat.score >= 0.0 && cat.score <= 1.0)
+    }
+    let perf = pharos_core.category_score_value(report, .Performance)
+    let seo = pharos_core.category_score_value(report, .Seo)
+    assert(perf > 0.0)
+    assert(seo > 0.5)
+}
+
+test "fetch_raw_http and fetch_page_deep_native handle invalid URL gracefully without network I/O" {
+    provide { std.sys.Host } {
+        let raw = fetch_raw_http("not-a-valid-url", 1000)
+        assert(!raw.ok)
+        assert(raw.status_code == 0)
+
+        let snap = fetch_page_deep_native("not-a-valid-url", .Mobile, .Simulated, 1000)
+        assert(snap.status_code == 0)
+        assert(!snap.trace.has_trace)
+        assert(snap.requests.is_empty())
+    }
+}

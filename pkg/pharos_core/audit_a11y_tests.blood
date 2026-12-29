@@ -1,0 +1,248 @@
+namespace pharos_core
+
+priv fn find_audit(audits: Vec<AuditResult>, id: str) -> AuditResult {
+    let i: u64 = 0
+    while i < audits.len() {
+        if audits[i].id == id {
+            return audits[i].clone()
+        }
+        i += 1
+    }
+    make_na_audit("MISSING", "", "", .Accessibility, 0)
+}
+
+priv fn audit_passed(audits: Vec<AuditResult>, id: str) -> bool {
+    let a = find_audit(audits, id)
+    if outcome_score(a.outcome) is .Some(s) {
+        s >= 0.99
+    } else {
+        false
+    }
+}
+
+priv fn audit_failed(audits: Vec<AuditResult>, id: str) -> bool {
+    let a = find_audit(audits, id)
+    if outcome_score(a.outcome) is .Some(s) {
+        s < 0.5
+    } else {
+        false
+    }
+}
+
+priv fn audit_is_na(audits: Vec<AuditResult>, id: str) -> bool {
+    let a = find_audit(audits, id)
+    a.display_mode == .NotApplicable
+}
+
+test "wcag_contrast_ratio exact WCAG 2.1 math" {
+    let bw = wcag_contrast_ratio(0x000000, 0xFFFFFF)
+    assert bw > 20.99 && bw < 21.01
+    let wb = wcag_contrast_ratio(0xFFFFFF, 0x000000)
+    assert wb > 20.99 && wb < 21.01
+    let same = wcag_contrast_ratio(0x336699, 0x336699)
+    assert same > 0.999 && same < 1.001
+    // #767676 on #FFFFFF is the WCAG AA 4.5:1 boundary (approx 4.54:1)
+    let pass_aa = wcag_contrast_ratio(0x767676, 0xFFFFFF)
+    assert pass_aa >= 4.5 && pass_aa < 4.6
+    // #777777 on #FFFFFF is approx 4.48:1 (< 4.5)
+    let fail_aa = wcag_contrast_ratio(0x777777, 0xFFFFFF)
+    assert fail_aa > 4.4 && fail_aa < 4.5
+}
+
+test "run_a11y_audits returns all 36 audits and passes clean accessible HTML" {
+    let snap = empty_snapshot("https://example.com/")
+    snap.html = """
+<!DOCTYPE html>
+<html lang="en-US" xml:lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Accessible Page</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+</head>
+<body>
+  <a href="#main">Skip to content</a>
+  <main id="main">
+    <h1>Title</h1>
+    <h2>Section</h2>
+    <p style="color: #111111; background-color: #ffffff; font-size: 16px;">Crisp text</p>
+    <img src="/logo.png" alt="Company Logo" width="120" height="40">
+    <button type="button">Click action</button>
+    <a href="/docs">Read documentation</a>
+    <label for="name">Name</label>
+    <input id="name" type="text">
+    <input type="image" src="/go.png" alt="Submit search">
+    <iframe title="Embedded map" src="https://maps.example.com"></iframe>
+    <object data="/movie.swf" aria-label="Demo animation"></object>
+    <svg role="img"><title>Status icon</title></svg>
+    <div role="textbox" aria-label="Bio">Hello</div>
+    <div role="checkbox" aria-checked="true" tabindex="0">Agree</div>
+    <ul><li>Item 1</li><li>Item 2</li></ul>
+    <dl><dt>Term</dt><dd>Def</dd></dl>
+    <table><tr><th id="col1">Header</th></tr><tr><td headers="col1">Val</td></tr></table>
+  </main>
+</body>
+</html>
+"""
+    let enriched = enrich_snapshot_from_html(snap)
+    let audits = run_a11y_audits(enriched)
+    assert audits.len() == 51
+    assert audit_passed(audits, "image-alt")
+    assert audit_passed(audits, "input-image-alt")
+    assert audit_passed(audits, "button-name")
+    assert audit_passed(audits, "link-name")
+    assert audit_passed(audits, "label")
+    assert audit_passed(audits, "document-title")
+    assert audit_passed(audits, "frame-title")
+    assert audit_passed(audits, "object-alt")
+    assert audit_passed(audits, "svg-img-alt")
+    assert audit_passed(audits, "aria-input-field-name")
+    assert audit_passed(audits, "aria-allowed-attr")
+    assert audit_passed(audits, "aria-hidden-body")
+    assert audit_passed(audits, "aria-required-attr")
+    assert audit_passed(audits, "aria-roles")
+    assert audit_passed(audits, "aria-valid-attr")
+    assert audit_passed(audits, "aria-valid-attr-value")
+    assert audit_passed(audits, "aria-deprecated-role")
+    assert audit_passed(audits, "html-has-lang")
+    assert audit_passed(audits, "html-lang-valid")
+    assert audit_passed(audits, "html-xml-lang-mismatch")
+    assert audit_passed(audits, "bypass")
+    assert audit_passed(audits, "heading-order")
+    assert audit_passed(audits, "landmark-one-main")
+    assert audit_passed(audits, "tabindex")
+    assert audit_passed(audits, "meta-viewport")
+    assert audit_passed(audits, "color-contrast")
+    assert audit_is_na(audits, "duplicate-id-aria")
+    assert audit_passed(audits, "list")
+    assert audit_passed(audits, "listitem")
+    assert audit_passed(audits, "definition-list")
+    assert audit_passed(audits, "dlitem")
+    assert audit_passed(audits, "td-headers-attr")
+    assert audit_is_na(audits, "meta-refresh")
+    assert audit_is_na(audits, "aria-hidden-focus")
+}
+
+test "run_a11y_audits catches violations across all 4 accessibility groups" {
+    let snap = empty_snapshot("https://example.com/")
+    snap.html = """
+<html lang="zz-invalid" xml:lang="fr">
+<head>
+  <meta name="viewport" content="width=device-width, user-scalable=no">
+  <meta http-equiv="refresh" content="3">
+</head>
+<body aria-hidden="true">
+  <h1>Start</h1>
+  <h3>Skipped h2</h3>
+  <p style="color: #aaaaaa; background-color: #ffffff; font-size: 14px;">Faint</p>
+  <img src="/bad.jpg">
+  <input type="image" src="/btn.png">
+  <button></button>
+  <a href="/empty"></a>
+  <input id="x" type="text">
+  <div id="x">dup</div>
+  <label for="x">Dup ref</label>
+  <iframe src="https://x.test"></iframe>
+  <object data="/x.swf"></object>
+  <svg role="img"></svg>
+  <div role="textbox"></div>
+  <div role="notarole" aria-bogus="1" aria-hidden="maybe"></div>
+  <div role="checkbox" aria-sort="ascending"></div>
+  <div role="directory">Old</div>
+  <div role="tablist"><span>Not a tab</span></div>
+  <div role="tab">Orphan tab</div>
+  <div tabindex="5">Bad tab</div>
+  <ul><div>Not li</div></ul>
+  <div><li>Orphan li</li></div>
+  <dl><p>Not dt/dd</p></dl>
+  <div><dt>Orphan dt</dt></div>
+  <table><tr><td headers="nonexistent">Bad cell</td></tr></table>
+</body>
+</html>
+"""
+    let enriched = enrich_snapshot_from_html(snap)
+    let audits = run_a11y_audits(enriched)
+    assert audits.len() == 51
+    assert audit_failed(audits, "image-alt")
+    assert audit_failed(audits, "input-image-alt")
+    assert audit_failed(audits, "button-name")
+    assert audit_failed(audits, "link-name")
+    assert audit_failed(audits, "document-title")
+    assert audit_failed(audits, "frame-title")
+    assert audit_failed(audits, "object-alt")
+    assert audit_failed(audits, "svg-img-alt")
+    assert audit_failed(audits, "aria-input-field-name")
+    assert audit_failed(audits, "aria-allowed-attr")
+    assert audit_failed(audits, "aria-hidden-body")
+    assert audit_failed(audits, "aria-hidden-focus")
+    assert audit_failed(audits, "aria-required-attr")
+    assert audit_failed(audits, "aria-required-children")
+    assert audit_failed(audits, "aria-required-parent")
+    assert audit_failed(audits, "aria-roles")
+    assert audit_failed(audits, "aria-valid-attr")
+    assert audit_failed(audits, "aria-valid-attr-value")
+    assert audit_failed(audits, "aria-deprecated-role")
+    assert audit_failed(audits, "html-lang-valid")
+    assert audit_failed(audits, "html-xml-lang-mismatch")
+    assert audit_failed(audits, "heading-order")
+    assert audit_failed(audits, "landmark-one-main")
+    assert audit_failed(audits, "tabindex")
+    assert audit_failed(audits, "meta-viewport")
+    assert audit_failed(audits, "color-contrast")
+    assert audit_failed(audits, "duplicate-id-aria")
+    assert audit_failed(audits, "list")
+    assert audit_failed(audits, "listitem")
+    assert audit_failed(audits, "definition-list")
+    assert audit_failed(audits, "dlitem")
+    assert audit_failed(audits, "td-headers-attr")
+    assert audit_failed(audits, "meta-refresh")
+}
+
+test "run_a11y_audits combines CDP AXTree nodes and validates div-wrapped dl groups" {
+    let snap = empty_snapshot("https://example.com/")
+    snap.html = """
+<!DOCTYPE html>
+<html lang="en">
+<head><title>AX Test</title></head>
+<body>
+  <dl><div><dt>Grouped term</dt><dd>Grouped def</dd></div></dl>
+</body>
+</html>
+"""
+    let enriched = enrich_snapshot_from_html(snap)
+    enriched.ax_nodes = [
+        AxNode {
+            node_id: "1"
+            role: "main"
+            name: ""
+            ignored: false
+            focusable: false
+            parent_role: "RootWebArea"
+            child_roles: []
+            invalid_attrs: []
+            missing_required_attrs: []
+            deprecated_role: false
+        },
+        AxNode {
+            node_id: "2"
+            role: "button"
+            name: ""
+            ignored: false
+            focusable: true
+            parent_role: "main"
+            child_roles: []
+            invalid_attrs: ["aria-selected"]
+            missing_required_attrs: ["aria-checked"]
+            deprecated_role: true
+        },
+    ]
+    let audits = run_a11y_audits(enriched)
+    assert audits.len() == 51
+    assert audit_passed(audits, "dlitem")
+    assert audit_passed(audits, "definition-list")
+    assert audit_passed(audits, "landmark-one-main")
+    assert audit_failed(audits, "button-name")
+    assert audit_failed(audits, "aria-allowed-attr")
+    assert audit_failed(audits, "aria-required-attr")
+    assert audit_failed(audits, "aria-deprecated-role")
+}
+

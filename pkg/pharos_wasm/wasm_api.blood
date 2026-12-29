@@ -1,0 +1,148 @@
+namespace pharos_wasm
+
+// Pure Blood implementations of the WASM API payloads (tested natively in Blood).
+// The `@export` linear-memory shims below delegate directly to these functions so
+// `pharos_core.wasm` compiles with ZERO host imports (`WebAssembly.Module.imports(mod).length === 0`).
+
+pub fn form_factor_from_code(code: i32) -> pharos_core.FormFactor {
+    if code == 1 { .Desktop } else { .Mobile }
+}
+
+pub fn audit_html_to_lhr(html: str, url: str, form_factor_code: i32) -> str {
+    let cfg = pharos_core.default_config()
+    cfg.form_factor = form_factor_from_code(form_factor_code)
+    let report = pharos_core.audit_html_static(html, url, cfg)
+    pharos_core.encode_lhr_json(report)
+}
+
+pub fn analyze_trace_to_lhr(trace_json: str, form_factor_code: i32) -> str {
+    let cfg = pharos_core.default_config()
+    cfg.form_factor = form_factor_from_code(form_factor_code)
+    cfg.throttling = .Provided
+    let report = pharos_core.analyze_chrome_trace(trace_json, "https://trace.local/", cfg)
+    pharos_core.encode_lhr_json(report)
+}
+
+pub fn render_html_from_lhr(lhr_json: str) -> str fails { std.json.Bad } {
+    let report = pharos_core.parse_lhr_summary(lhr_json)?
+    pharos_core.render_html_report(report)
+}
+
+pub fn render_sarif_from_lhr(lhr_json: str) -> str fails { std.json.Bad } {
+    let report = pharos_core.parse_lhr_summary(lhr_json)?
+    pharos_core.render_sarif(report)
+}
+
+pub fn compare_lhr_to_json(base_json: str, curr_json: str) -> str fails { std.json.Bad } {
+    let base = pharos_core.parse_lhr_summary(base_json)?
+    let curr = pharos_core.parse_lhr_summary(curr_json)?
+    let diff = pharos_core.compare_reports(base, curr)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"baselineUrl\":")
+    b.push_str(std.json.encode(diff.baseline_url))
+    b.push_str(",\"currentUrl\":")
+    b.push_str(std.json.encode(diff.current_url))
+    b.push_str(",\"categoryDeltas\":[")
+    for i in 0..diff.category_deltas.len() {
+        if i > 0 { b.push_byte(',') }
+        let d = diff.category_deltas[i]
+        b.push_str("{\"category\":")
+        b.push_str(std.json.encode(pharos_core.category_id_str(d.category)))
+        b.push_str(",\"baselineScore\":")
+        b.push_str("${d.baseline_score}")
+        b.push_str(",\"currentScore\":")
+        b.push_str("${d.current_score}")
+        b.push_str(",\"delta\":")
+        b.push_str("${d.delta}")
+        b.push_byte('}')
+    }
+    b.push_str("],\"regressions\":[")
+    for i in 0..diff.regressions.len() {
+        if i > 0 { b.push_byte(',') }
+        let r = diff.regressions[i]
+        b.push_str("{\"id\":")
+        b.push_str(std.json.encode(r.audit_id))
+        b.push_str(",\"title\":")
+        b.push_str(std.json.encode(r.title))
+        b.push_str(",\"baselineScore\":")
+        b.push_str("${r.baseline_score}")
+        b.push_str(",\"currentScore\":")
+        b.push_str("${r.current_score}")
+        b.push_byte('}')
+    }
+    b.push_str("],\"improvements\":[")
+    for i in 0..diff.improvements.len() {
+        if i > 0 { b.push_byte(',') }
+        let r = diff.improvements[i]
+        b.push_str("{\"id\":")
+        b.push_str(std.json.encode(r.audit_id))
+        b.push_str(",\"title\":")
+        b.push_str(std.json.encode(r.title))
+        b.push_str(",\"baselineScore\":")
+        b.push_str("${r.baseline_score}")
+        b.push_str(",\"currentScore\":")
+        b.push_str("${r.current_score}")
+        b.push_byte('}')
+    }
+    b.push_str("],\"markdown\":")
+    b.push_str(std.json.encode(pharos_core.render_regression_markdown(diff)))
+    b.push_byte('}')
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+// --- Zero-import C/WASM ABI exports (matches wasm/ABI.md) ---
+
+@export("pharos_abi_version")
+pub fn pharos_abi_version() -> i32 {
+    1
+}
+
+// Writes output string into caller-provided `out` slice; returns byte length written,
+// or negative required byte length if `out` is too small.
+priv fn write_to_buf(text: str, mut out: [u8]) -> i32 {
+    let n = text.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    for i in 0..n {
+        out[i] = text.byte(i)
+    }
+    n.to_i32()
+}
+
+@export("pharos_audit_html_into")
+pub fn pharos_audit_html_into(html: [u8], url: [u8], form_factor: i32, mut out: [u8]) -> i32 {
+    let h = try { std.text.from_utf8_slice(html)? } catch { std.Malformed { .. } => return -1 }
+    let u = try { std.text.from_utf8_slice(url)? } catch { std.Malformed { .. } => return -1 }
+    let lhr = audit_html_to_lhr(h, u, form_factor)
+    write_to_buf(lhr, mut out)
+}
+
+@export("pharos_analyze_trace_into")
+pub fn pharos_analyze_trace_into(trace: [u8], form_factor: i32, mut out: [u8]) -> i32 {
+    let t = try { std.text.from_utf8_slice(trace)? } catch { std.Malformed { .. } => return -1 }
+    let lhr = analyze_trace_to_lhr(t, form_factor)
+    write_to_buf(lhr, mut out)
+}
+
+@export("pharos_render_html_into")
+pub fn pharos_render_html_into(lhr: [u8], mut out: [u8]) -> i32 {
+    let s = try { std.text.from_utf8_slice(lhr)? } catch { std.Malformed { .. } => return -1 }
+    let rendered = try { render_html_from_lhr(s)? } catch { std.json.Bad { .. } => return -2 }
+    write_to_buf(rendered, mut out)
+}
+
+@export("pharos_render_sarif_into")
+pub fn pharos_render_sarif_into(lhr: [u8], mut out: [u8]) -> i32 {
+    let s = try { std.text.from_utf8_slice(lhr)? } catch { std.Malformed { .. } => return -1 }
+    let rendered = try { render_sarif_from_lhr(s)? } catch { std.json.Bad { .. } => return -2 }
+    write_to_buf(rendered, mut out)
+}
+
+@export("pharos_compare_reports_into")
+pub fn pharos_compare_reports_into(base: [u8], curr: [u8], mut out: [u8]) -> i32 {
+    let b = try { std.text.from_utf8_slice(base)? } catch { std.Malformed { .. } => return -1 }
+    let c = try { std.text.from_utf8_slice(curr)? } catch { std.Malformed { .. } => return -1 }
+    let rendered = try { compare_lhr_to_json(b, c)? } catch { std.json.Bad { .. } => return -2 }
+    write_to_buf(rendered, mut out)
+}

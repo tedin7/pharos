@@ -1,0 +1,131 @@
+namespace pharos_core
+
+fn lantern_mk_req(
+    url: str,
+    rtype: str,
+    transfer: u64,
+    decoded: u64,
+    blocking: bool,
+    initiator: str,
+    server_ms: f64,
+) -> NetworkRequest {
+    NetworkRequest {
+        url: url.clone()
+        resource_type: rtype.clone()
+        mime_type: ""
+        status_code: 200
+        protocol: "h2"
+        start_ms: 0.0
+        response_start_ms: server_ms
+        end_ms: server_ms + 20.0
+        transfer_bytes: transfer
+        decoded_bytes: decoded
+        is_render_blocking: blocking
+        is_third_party: false
+        is_https: url.starts_with("https://")
+        cache_max_age_sec: 3600
+        content_encoding: "br"
+        initiator_url: initiator.clone()
+        priority: "High"
+    }
+}
+
+test "lantern_mobile_slower_than_desktop" {
+    let reqs: Vec<NetworkRequest> = [
+        lantern_mk_req("https://example.com/", "Document", 30000, 90000, false, "", 80.0)
+        lantern_mk_req("https://example.com/styles.css", "Stylesheet", 45000, 180000, true, "https://example.com/", 20.0)
+        lantern_mk_req("https://example.com/app.js", "Script", 120000, 400000, false, "https://example.com/", 30.0)
+        lantern_mk_req("https://cdn.example.net/hero.webp", "Image", 180000, 180000, false, "https://example.com/styles.css", 40.0)
+    ]
+
+    let obs = empty_trace()
+    obs.has_trace = true
+    obs.fcp_ms = 250.0
+    obs.lcp_ms = 500.0
+    obs.lcp_url = "https://cdn.example.net/hero.webp"
+    obs.cls = 0.03
+    obs.total_bootup_ms = 120.0
+    obs.long_tasks = [
+        LongTask { start_ms: 300.0, duration_ms: 80.0, script_url: "https://example.com/app.js" }
+    ]
+
+    let mob = simulate_lantern(reqs, obs, .Mobile)
+    let desk = simulate_lantern(reqs, obs, .Desktop)
+
+    assert mob.has_trace && desk.has_trace
+    // Slow 4G Mobile (150ms RTT, 1.6Mbps, 4x CPU) must be significantly slower than Desktop (40ms RTT, 10Mbps, 1x CPU)
+    assert mob.ttfb_ms > desk.ttfb_ms
+    assert mob.fcp_ms > desk.fcp_ms
+    assert mob.lcp_ms > desk.lcp_ms
+    assert mob.tbt_ms > desk.tbt_ms
+    assert mob.tti_ms > desk.tti_ms
+    assert mob.speed_index_ms > desk.speed_index_ms
+    // Monotonicity invariants
+    assert mob.ttfb_ms <= mob.fcp_ms
+    assert mob.fcp_ms <= mob.lcp_ms
+    assert mob.lcp_ms <= mob.tti_ms
+    // CLS preserved
+    assert mob.cls == 0.03
+    assert desk.cls == 0.03
+}
+
+test "lantern_render_blocking_chain_increases_fcp" {
+    let base_reqs: Vec<NetworkRequest> = [
+        lantern_mk_req("https://example.com/", "Document", 20000, 60000, false, "", 50.0)
+    ]
+    let chained_reqs: Vec<NetworkRequest> = [
+        lantern_mk_req("https://example.com/", "Document", 20000, 60000, false, "", 50.0)
+        lantern_mk_req("https://example.com/a.css", "Stylesheet", 30000, 90000, true, "https://example.com/", 20.0)
+        lantern_mk_req("https://example.com/b.css", "Stylesheet", 30000, 90000, true, "https://example.com/a.css", 20.0)
+    ]
+    let obs = empty_trace()
+    let m_base = simulate_lantern(base_reqs, obs, .Mobile)
+    let m_chain = simulate_lantern(chained_reqs, obs, .Mobile)
+    assert m_chain.fcp_ms > m_base.fcp_ms + 300.0
+}
+
+test "lantern_empty_requests_fallback_and_cycle_safety" {
+    let obs = empty_trace()
+    obs.has_trace = true
+    obs.ttfb_ms = 100.0
+    obs.fcp_ms = 300.0
+    obs.lcp_ms = 600.0
+    obs.tbt_ms = 80.0
+    obs.cls = 0.05
+
+    let empty_reqs: Vec<NetworkRequest> = []
+    let mob = simulate_lantern(empty_reqs, obs, .Mobile)
+    let desk = simulate_lantern(empty_reqs, obs, .Desktop)
+    assert mob.has_trace && desk.has_trace
+    assert mob.fcp_ms > desk.fcp_ms
+    assert mob.tbt_ms > desk.tbt_ms
+    assert mob.cls == 0.05
+
+    // Cyclic initiator_url must not hang or produce NaN
+    let cyclic: Vec<NetworkRequest> = [
+        lantern_mk_req("https://example.com/", "Document", 10000, 30000, false, "", 40.0)
+        lantern_mk_req("https://example.com/a.js", "Script", 10000, 30000, true, "https://example.com/b.js", 10.0)
+        lantern_mk_req("https://example.com/b.js", "Script", 10000, 30000, true, "https://example.com/a.js", 10.0)
+    ]
+    let m_cyc = simulate_lantern(cyclic, empty_trace(), .Mobile)
+    assert m_cyc.has_trace
+    assert !std.f64.is_nan(m_cyc.fcp_ms)
+    assert m_cyc.fcp_ms > 0.0
+}
+
+test "lantern_url_origin_and_js_synthesis_without_trace" {
+    assert url_origin("https://cdn.example.com:8443/assets/app.js") == "https://cdn.example.com:8443"
+    assert url_origin("http://example.com") == "http://example.com"
+    assert url_origin("/relative/path.js") == ""
+
+    // Heavy JS bundle without observed trace should synthesize TBT & bootup time on Mobile 4x CPU
+    let reqs: Vec<NetworkRequest> = [
+        lantern_mk_req("https://app.example.com/", "Document", 20000, 60000, false, "", 50.0)
+        lantern_mk_req("https://app.example.com/vendor.js", "Script", 250000, 900000, false, "https://app.example.com/", 30.0)
+    ]
+    let mob = simulate_lantern(reqs, empty_trace(), .Mobile)
+    let desk = simulate_lantern(reqs, empty_trace(), .Desktop)
+    assert mob.tbt_ms > desk.tbt_ms
+    assert mob.total_bootup_ms > desk.total_bootup_ms
+    assert mob.long_tasks.len() >= 1
+}
