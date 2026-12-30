@@ -154,11 +154,14 @@ function callInto(exportName, stringInputs, extraScalars = [], initialCap = 1310
     }
 
     let cap = initialCap;
+    let trapped = false;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const outPtr = e.blood_alloc(cap, 16) >>> 0;
       if (outPtr === 0) throw new PharosWasmError('ALLOC_FAILED', `blood_alloc(${cap}) failed`);
+      const outCap = cap;
+      let nextCap = cap;
       try {
-        const written = fn(...encodedArgs, ...extraScalars, outPtr, cap);
+        const written = fn(...encodedArgs, ...extraScalars, outPtr, outCap);
         if (written >= 0) {
           return textDecoder.decode(new Uint8Array(memory.buffer, outPtr, written));
         }
@@ -169,15 +172,26 @@ function callInto(exportName, stringInputs, extraScalars = [], initialCap = 1310
           throw new PharosWasmError('INVALID_JSON', `${exportName}: invalid JSON input`);
         }
         // Negative value < -2 is -required_len
-        cap = Math.abs(written) + 64;
+        nextCap = Math.abs(written) + 64;
+      } catch (err) {
+        if (err instanceof WebAssembly.RuntimeError) {
+          trapped = true;
+          runtime = { state: 'uninitialized' };
+        }
+        throw err;
       } finally {
-        e.blood_free(outPtr, cap);
+        if (!trapped) {
+          e.blood_free(outPtr, outCap);
+        }
       }
+      cap = nextCap;
     }
     throw new PharosWasmError('BUFFER_TOO_SMALL', `${exportName}: output buffer retry exceeded`);
   } finally {
-    for (const [ptr, len] of allocated) {
-      e.blood_free(ptr, len);
+    if (!trapped) {
+      for (const [ptr, len] of allocated) {
+        e.blood_free(ptr, len);
+      }
     }
   }
 }

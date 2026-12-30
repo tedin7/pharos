@@ -966,7 +966,7 @@ fn fetch_raw_http_bounded(
     url: str,
     timeout_ms: u64,
     max_body_bytes: u64,
-) -> (RawHttpResponse, u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> (RawHttpResponse, u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let start_ns = std.sys.Clock.now()
     if parse_absolute_url(url) is .None {
         let end_ns = std.sys.Clock.now()
@@ -1063,7 +1063,7 @@ fn fetch_raw_http_bounded(
 pub fn fetch_raw_http(
     url: str,
     timeout_ms: u64,
-) -> RawHttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> RawHttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let pair = fetch_raw_http_bounded(url, timeout_ms, SUBRESOURCE_BODY_CAP_BYTES)
     pair.0
 }
@@ -1636,7 +1636,7 @@ pub fn fetch_page_deep_native(
     form_factor: pharos_core.FormFactor,
     throttling: pharos_core.ThrottlingMode,
     timeout_ms: u64,
-) -> pharos_core.PageSnapshot needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> pharos_core.PageSnapshot needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let eff_timeout = if timeout_ms == 0 { 10000 } else { timeout_ms }
 
     // 1. Fetch main HTML document with true streaming TTFB measurement

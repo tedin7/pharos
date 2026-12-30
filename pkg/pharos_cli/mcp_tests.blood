@@ -13,7 +13,7 @@ fn sample_trace_json() -> str {
 }
 
 test "MCP initialize, notifications/initialized, and ping" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#
         let .Some(init_resp) = handle_mcp_request(init_req) else {
             assert false
@@ -55,7 +55,7 @@ test "MCP initialize, notifications/initialized, and ping" {
 }
 
 test "MCP tools/list exposes all 4 Pharos tools with JSON schemas" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let .Some(resp) = handle_mcp_request(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#) else {
             assert false
             return
@@ -72,7 +72,7 @@ test "MCP tools/list exposes all 4 Pharos tools with JSON schemas" {
 }
 
 test "MCP tools/call pharos_audit_html returns LHR JSON and summary" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"pharos_audit_html\",\"arguments\":{\"html\":${std.json.encode(sample_good_html())},\"url\":\"https://example.com\",\"form_factor\":\"desktop\"}}}"
         let .Some(resp) = handle_mcp_request(req) else {
             assert false
@@ -114,7 +114,7 @@ test "MCP tools/call pharos_audit_html returns LHR JSON and summary" {
 }
 
 test "MCP tools/call pharos_analyze_trace returns valid LHR JSON" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"pharos_analyze_trace\",\"arguments\":{\"trace_json\":${std.json.encode(sample_trace_json())},\"url\":\"https://trace.example\"}}}"
         let .Some(resp) = handle_mcp_request(req) else {
             assert false
@@ -152,7 +152,7 @@ test "MCP tools/call pharos_analyze_trace returns valid LHR JSON" {
 }
 
 test "MCP tools/call pharos_compare_reports returns Markdown regression diff" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let cfg = pharos_core.default_config()
         let base_r = pharos_core.audit_html_static(sample_good_html(), "https://example.com", cfg)
         let curr_r = pharos_core.audit_html_static(sample_poor_html(), "https://example.com", cfg)
@@ -189,7 +189,7 @@ test "MCP tools/call pharos_compare_reports returns Markdown regression diff" {
 }
 
 test "MCP error handling: unknown method, bad args, invalid JSON, and bad crawl URL" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         // Unknown method -> -32601
         let .Some(r1) = handle_mcp_request(r#"{"jsonrpc":"2.0","id":10,"method":"no/such/method"}"#) else {
             assert false
@@ -228,7 +228,7 @@ test "MCP error handling: unknown method, bad args, invalid JSON, and bad crawl 
 }
 
 test "run_mcp_stdio processes multi-line JSON-RPC stream via Stdio.Capture" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         provide { std.sys.Stdio.Capture } {
             let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
             std.sys.Stdio.Capture.feed_text(input)

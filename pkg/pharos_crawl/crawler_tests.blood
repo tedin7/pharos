@@ -237,7 +237,7 @@ test "crawl_site_from_fixtures expands sitemap index and handles invalid seed" {
 }
 
 test "fetch_page_http returns graceful error on invalid URL without network I/O" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let p = fetch_page_http("not-a-valid-url", 1000)
         assert(p.status_code == 0)
         assert(p.error is .Some)

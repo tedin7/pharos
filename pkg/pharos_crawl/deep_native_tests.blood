@@ -610,7 +610,7 @@ test "build_deep_native_snapshot populates requests, images, trace, robots and r
 }
 
 test "fetch_raw_http and fetch_page_deep_native handle invalid URL gracefully without network I/O" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let raw = fetch_raw_http("not-a-valid-url", 1000)
         assert(!raw.ok)
         assert(raw.status_code == 0)

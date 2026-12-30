@@ -383,7 +383,7 @@ fn call_tool_analyze_trace(id_raw: str, args_opt: Option<std.json.Cursor>) -> st
 fn call_tool_crawl_static(
     id_raw: str,
     args_opt: Option<std.json.Cursor>,
-) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let .Some(args) = args_opt else {
         return mcp_tool_result(id_raw, "missing required argument 'url'", true)
     }
@@ -462,7 +462,7 @@ fn call_tool_compare_reports(id_raw: str, args_opt: Option<std.json.Cursor>) -> 
 
 fn dispatch_mcp_parsed(
     root: std.json.Cursor,
-) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.json.Bad } {
+) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } fails { std.json.Bad } {
     if root.kind()? != .Object {
         return .Some(jsonrpc_error("null", -32600, "Invalid Request: expected JSON object"))
     }
@@ -568,7 +568,7 @@ fn dispatch_mcp_parsed(
 /// Processes a single JSON-RPC 2.0 MCP line and returns an optional response JSON line.
 pub fn handle_mcp_request(
     line: str,
-) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return .None
@@ -615,7 +615,7 @@ fn write_mcp_response(resp: str) -> bool needs { std.sys.Stdio } {
 }
 
 /// Runs the line-delimited JSON-RPC 2.0 MCP server loop on stdin/stdout until EOF.
-pub fn run_mcp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+pub fn run_mcp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let buf = std.bytes.Bytes.with_capacity(4096)
 
     while true {

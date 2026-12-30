@@ -262,7 +262,7 @@ fn fetch_page_http_with_ua(
     url: str,
     timeout_ms: u64,
     user_agent: str,
-) -> CrawledPage needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> CrawledPage needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let start_ns = std.sys.Clock.now()
 
     if parse_absolute_url(url) is .None {
@@ -380,7 +380,7 @@ fn fetch_page_http_with_ua(
 pub fn fetch_page_http(
     url: str,
     timeout_ms: u64,
-) -> CrawledPage needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> CrawledPage needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     fetch_page_http_with_ua(url, timeout_ms, "Pharos/0.1 (+https://github.com/tedin7/pharos)")
 }
 
@@ -428,7 +428,7 @@ fn filter_enqueue_candidates(
 pub fn crawl_site(
     seed_url: str,
     config: CrawlConfig,
-) -> CrawlSiteResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> CrawlSiteResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let .Some(norm_seed) = normalize_url(seed_url, seed_url) else {
         return CrawlSiteResult {
             seed_url: seed_url.clone()
