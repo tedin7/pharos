@@ -1,0 +1,42 @@
+# pharos
+
+> Native Google Lighthouse v12/13 replacement written in Blood: 119 audits, pure-Blood Lantern simulator, zero-Chrome `--native` mode, `0`-import WASM core (`764 KB`), and built-in MCP stdio server.
+
+- Repository: https://github.com/tedin7/pharos
+- Latest release: `v0.1.0`
+- Blood toolchain: `0.0.28`
+- License: MIT
+
+## Build & Run
+
+```sh
+git clone https://github.com/tedin7/pharos && cd pharos
+blood pkg fetch
+blood check --all-errors
+blood test --release
+blood build pharos_cli.main --release -o bin/pharos
+./bin/pharos https://example.com --runs 3 --json-out report.json
+```
+
+## Workspace Packages
+
+- `pkg/pharos_core` (`caps: []`, zero `unsafe`, zero FFI): 119 audits (Perf/A11y/BP/SEO), Lantern DAG simulator, Chrome trace parser, LHR/HTML/SARIF/CLI reporters
+- `pkg/pharos_wasm` (`caps: []`, 0 host imports): `wasm32-unknown-unknown` exports (`pharos_audit_html`, `pharos_analyze_trace`, etc.)
+- `pkg/pharos_cdp`: live Chromium CDP collector via `tedin7/bloodwright` (`pharos-cdp-facade`)
+- `pkg/pharos_crawl`: two-stage HTTP crawler, `robots.txt`/`sitemap.xml`, route-template clustering, `--native` 0-Chrome mode
+- `pkg/pharos_cli`: single-binary CLI, persistent warm `daemon`, and MCP stdio server (`pharos mcp`)
+
+## Verify
+
+```sh
+blood check && BLOOD_NO_VERDICT_CACHE=1 blood test
+```
+
+## Links
+
+- [JOIN.md](JOIN.md): coding-agent & contributor quickstart prompt
+- [docs/ROADMAP.md](docs/ROADMAP.md): shipped features and v0.2 -> v1.0 roadmap
+- [CONTRIBUTING.md](CONTRIBUTING.md): capability boundaries, module layout, and PR guidelines
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system design and `PageSnapshot` contract
+- [bench/results/BENCHMARK.md](bench/results/BENCHMARK.md): parity and performance benchmark methodology
+- [wasm/README.md](wasm/README.md): zero-import WebAssembly wrapper and ABI

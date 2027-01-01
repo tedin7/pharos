@@ -1,9 +1,12 @@
 # pharos
 
+[![CI](https://github.com/tedin7/pharos/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/pharos/actions/workflows/ci.yml)
 [![BloodPkg](https://img.shields.io/badge/BloodPkg-pharos__core-c41e3a.svg)](https://bloodpkg.org/pkg/tedin7/pharos/pharos_core/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Blood](https://img.shields.io/badge/blood-0.0.25-e3142b.svg)](https://github.com/anomalyco/blood)
+[![Blood](https://img.shields.io/badge/blood-0.0.28-e3142b.svg)](https://github.com/anomalyco/blood)
 [![WASM](https://img.shields.io/badge/wasm-0%20imports%20%7C%20764%20KB-654ff0.svg)](wasm/README.md)
+
+[Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
 
 A native, single-binary **Google Lighthouse v12/13 replacement** written in [Blood](https://github.com/anomalyco/blood).
 
