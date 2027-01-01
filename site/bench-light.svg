@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 320" width="800" height="320" role="img" aria-label="pharos benchmark chart: 5-site total wall-clock time and score parity vs Google Lighthouse 13.9.1">
+  <rect x="1" y="1" width="798" height="318" rx="14" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+  <text x="36" y="38" fill="#1f2328" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="16" font-weight="700">5-Site Total Audit Time vs Google Lighthouse 13.9.1</text>
+  <text x="36" y="58" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">Lower is better · Linux aarch64 · Chromium 138.0.7204.168 · Node v24.20.0</text>
+
+  <!-- Row 1: Lighthouse -->
+  <text x="36" y="102" fill="#1f2328" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13.5" font-weight="600">Lighthouse 13.9.1</text>
+  <rect x="236" y="84" width="350" height="24" rx="5" fill="#8c959f"/>
+  <text x="596" y="101" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">109.19 s</text>
+  <text x="764" y="101" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">baseline</text>
+
+  <!-- Row 2: Pharos Cold -->
+  <text x="36" y="142" fill="#1f2328" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13.5" font-weight="600">Pharos Cold (no daemon)</text>
+  <rect x="236" y="124" width="350" height="24" rx="5" fill="#eaeef2"/>
+  <rect x="236" y="124" width="84" height="24" rx="5" fill="#bf8700"/>
+  <text x="330" y="141" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">26.16 s</text>
+  <text x="764" y="141" text-anchor="end" fill="#9a6700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">4.2× faster</text>
+
+  <!-- Row 3: Pharos Warm -->
+  <text x="36" y="182" fill="#1f2328" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13.5" font-weight="600">Pharos Warm (daemon)</text>
+  <rect x="236" y="164" width="350" height="24" rx="5" fill="#eaeef2"/>
+  <rect x="236" y="164" width="53" height="24" rx="5" fill="#1a7f37"/>
+  <text x="299" y="181" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">16.42 s</text>
+  <text x="764" y="181" text-anchor="end" fill="#116329" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">6.7× faster</text>
+
+  <!-- Row 4: Pharos native -->
+  <text x="36" y="222" fill="#1f2328" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13.5" font-weight="600">Pharos --native (0-Chrome)</text>
+  <rect x="236" y="204" width="350" height="24" rx="5" fill="#eaeef2"/>
+  <rect x="236" y="204" width="47" height="24" rx="5" fill="#0969da"/>
+  <text x="293" y="221" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">14.51 s</text>
+  <text x="764" y="221" text-anchor="end" fill="#0550ae" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">7.5× faster</text>
+
+  <!-- Bottom summary strip -->
+  <rect x="36" y="250" width="728" height="48" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="158" y="271" text-anchor="middle" fill="#116329" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700">0.80 pts mean |Δ|</text>
+  <text x="158" y="288" text-anchor="middle" fill="#59636e" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11">30/40 exact 0 (10 sites, 3-run median)</text>
+
+  <line x1="286" y1="259" x2="286" y2="289" stroke="#d0d7de" stroke-width="1"/>
+
+  <text x="405" y="271" text-anchor="middle" fill="#9a6700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700">8.1–25.2 MB runner</text>
+  <text x="405" y="288" text-anchor="middle" fill="#59636e" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11">vs 398–463 MB Node (16×–51× less)</text>
+
+  <line x1="524" y1="259" x2="524" y2="289" stroke="#d0d7de" stroke-width="1"/>
+
+  <text x="644" y="271" text-anchor="middle" fill="#0550ae" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700">4.65 MB binary</text>
+  <text x="644" y="288" text-anchor="middle" fill="#59636e" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11">vs 212 MB Node + modules (45.6× smaller)</text>
+</svg>

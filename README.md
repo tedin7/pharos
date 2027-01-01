@@ -1,31 +1,48 @@
-<p align="center">
+<div align="center">
   <a href="https://tedin7.github.io/pharos/">
-    <img src="site/headline.png" alt="pharos — Pure-Blood Lighthouse v13 Replacement" width="838">
+    <img src="site/headline.png" alt="pharos — Pure-Blood Lighthouse v13 Replacement" width="800">
   </a>
-</p>
 
-<p align="center">
-  <a href="https://tedin7.github.io/pharos/"><strong>Live Demo &amp; Simulator</strong></a> ·
-  <a href="docs/ROADMAP.md">Roadmap</a> ·
-  <a href="skills/pharos/SKILL.md">Agent Skill</a> ·
-  <a href="JOIN.md">Join with an agent</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="llms.txt">llms.txt</a>
-</p>
+  <p><strong>119 Lighthouse audits. 6.7× faster. Zero Node.</strong></p>
 
-<p align="center">
-  <a href="https://github.com/tedin7/pharos/actions/workflows/ci.yml"><img src="https://github.com/tedin7/pharos/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://bloodpkg.org/pkg/tedin7/pharos/pharos_core/"><img src="https://img.shields.io/badge/BloodPkg-pharos__core-c41e3a.svg" alt="BloodPkg"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-0.0.28-e3142b.svg" alt="Blood"></a>
-  <a href="wasm/README.md"><img src="https://img.shields.io/badge/wasm-0%20imports%20%7C%20764%20KB-654ff0.svg" alt="WASM"></a>
-</p>
+  <p>Native single-binary Google Lighthouse v12/13 replacement written in pure Blood with a Lantern DAG simulator and 0-import WASM core.</p>
 
-A native, single-binary **Google Lighthouse v12/13 replacement** written in [Blood](https://github.com/anomalyco/blood).
+  <p>
+    <a href="https://tedin7.github.io/pharos/"><strong>Live Demo</strong></a> ·
+    <a href="bench/results/BENCHMARK.md">Benchmarks</a> ·
+    <a href="docs/ROADMAP.md">Roadmap</a> ·
+    <a href="skills/pharos/SKILL.md">Agent Skill</a> ·
+    <a href="JOIN.md">Join with an agent</a> ·
+    <a href="CONTRIBUTING.md">Contributing</a> ·
+    <a href="llms.txt">llms.txt</a>
+  </p>
+
+  <p>
+    <a href="https://github.com/tedin7/pharos/actions/workflows/ci.yml"><img src="https://github.com/tedin7/pharos/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="https://bloodpkg.org/pkg/tedin7/pharos/pharos_core/"><img src="https://img.shields.io/badge/BloodPkg-pharos__core-c41e3a.svg" alt="BloodPkg"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+    <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-0.0.28-e3142b.svg" alt="Blood"></a>
+    <a href="wasm/README.md"><img src="https://img.shields.io/badge/wasm-0%20imports%20%7C%20764%20KB-654ff0.svg" alt="WASM"></a>
+  </p>
+
+  <p>
+    <a href="https://tedin7.github.io/pharos/"><picture><source srcset="site/demo.webp" type="image/webp"><img src="site/headline.png" width="800" alt="pharos animated Lighthouse 4-category rings and speedup demo"></picture></a>
+  </p>
+</div>
+
+> [!WARNING]
+> **Pre-alpha toolchain.** `pharos` is built on [Blood `0.0.28`](https://github.com/anomalyco/blood) (pre-alpha). APIs, CLI flags, and compiler behavior may change between releases. Independent open-source project — not affiliated with Google Lighthouse or the Blood project. Built with AI assistance.
 
 `pharos` runs all 4 Lighthouse categories (**119 audits**: Performance with a pure-Blood port of Google Lighthouse `13.9.1`'s discrete-event **Lantern** simulator, Accessibility with `axe-core 4.14.1` parity, Best Practices, and SEO) over live Chromium via Chrome DevTools Protocol ([`tedin7/bloodwright`](https://github.com/tedin7/bloodwright)), with zero Node.js, zero `node_modules`, a zero-Chrome `--native` fast mode, a `0`-import WebAssembly core, and a built-in MCP stdio server.
 
-> Independent open-source project — not affiliated with Google Lighthouse or the Blood project. Built with AI assistance.
+## How It Works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/flow-dark.svg">
+    <img src="site/flow-light.svg" width="800" alt="pharos architecture flow: URL, DOM, or Trace into 119 pure-Blood audits into 4 Lighthouse scores">
+  </picture>
+</p>
 
 ## You need &nbsp;|&nbsp; You write
 
@@ -55,6 +72,13 @@ Paste this into your coding agent to contribute:
 ---
 
 ## Benchmarks vs Google Lighthouse `13.9.1`
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/bench-dark.svg">
+    <img src="site/bench-light.svg" width="800" alt="pharos benchmark chart comparing 5-site total audit time against Google Lighthouse 13.9.1">
+  </picture>
+</p>
 
 Measured on Linux `aarch64` (8 cores, 15 GiB RAM), Chromium `138.0.7204.168`, Node `v24.20.0`, invoking Google Lighthouse `13.9.1` directly (no `npx` startup overhead), with `VmRSS` sampled across the full process tree every 40 ms. Full methodology and per-site logs: [`bench/results/BENCHMARK.md`](bench/results/BENCHMARK.md).
 
@@ -93,7 +117,7 @@ On an extended 16-site suite (adding 6 unseen sites: `kernel.org`, `news.ycombin
 
 ### Build from source
 
-Requires Blood toolchain `0.0.25` (or newer) and Clang 16+. Chromium / Google Chrome is required only for live browser mode (`--native`, `analyze`, `audit-html`, and WASM require no browser).
+Requires Blood toolchain `0.0.28` (or newer) and Clang 16+. Chromium / Google Chrome is required only for live browser mode (`--native`, `analyze`, `audit-html`, and WASM require no browser).
 
 ```sh
 git clone https://github.com/tedin7/pharos
@@ -157,10 +181,11 @@ pharos/
 - **Narrower diagnostic surface:** Implements **119** scoring and core diagnostic audits (30 Performance, 51 Accessibility, 22 Best Practices, 16 SEO).
 - **Native Accessibility engine (not `axe-core.js`):** Rare edge cases in deep Shadow DOM, cross-origin iframes, or dynamic ARIA widgets may differ from `axe-core.js`.
 - **Pre-alpha toolchain & platform support:** Built with Blood `0.0.28` (`#de7e0ab5`). Verified on Linux `aarch64` and `x86_64`.
+- **When to use official Chrome Lighthouse instead:** Choose official [Google Lighthouse](https://github.com/GoogleChrome/lighthouse) when you need visual filmstrip screenshots, pixel-based Speed Index, the exact upstream `axe-core.js` runtime for complex Shadow DOM / cross-origin iframes, or niche diagnostic audits outside these 119.
 
 ## Docs
 
-- [Benchmark & Parity Report](bench/results/BENCHMARK.md) · [Architecture](docs/ARCHITECTURE.md) · [Audit Matrix & Plan](docs/PLAN.md) · [Progress Log](docs/PROGRESS.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+- [Benchmark & Parity Report](bench/results/BENCHMARK.md) · [Architecture](docs/ARCHITECTURE.md) · [Audit Matrix & Plan](docs/PLAN.md) · [Progress Log](docs/PROGRESS.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## License & Attributions
 

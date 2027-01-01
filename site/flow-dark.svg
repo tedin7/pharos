@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 280" width="800" height="280" role="img" aria-label="pharos architecture flow: URL or DOM into 119 pure-Blood audits into 4 Lighthouse scores">
+  <rect x="1" y="1" width="798" height="278" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <text x="400" y="38" text-anchor="middle" fill="#f0f6fc" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="16" font-weight="700">How pharos Audits a Page (Zero Node.js)</text>
+  <text x="400" y="59" text-anchor="middle" fill="#9da7b3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">Pure-Blood Lighthouse v13 pipeline · single 4.65 MB native binary</text>
+
+  <!-- Step 1 -->
+  <rect x="32" y="88" width="212" height="140" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="48" y="104" width="66" height="22" rx="11" fill="#1f2937" stroke="#fbbf24" stroke-width="1"/>
+  <text x="81" y="119" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">STEP 1</text>
+  <text x="48" y="152" fill="#f0f6fc" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="17" font-weight="700">URL / DOM / Trace</text>
+  <text x="48" y="176" fill="#9da7b3" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5">Live Chromium via CDP</text>
+  <text x="48" y="195" fill="#9da7b3" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5">(or --native / analyze / HTML)</text>
+  <text x="48" y="216" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">bloodwright · no screenshots</text>
+
+  <!-- Arrow 1 -->
+  <line x1="250" y1="158" x2="286" y2="158" stroke="#fbbf24" stroke-width="2.5" stroke-linecap="round"/>
+  <polygon points="282,151 294,158 282,165" fill="#fbbf24"/>
+
+  <!-- Step 2 -->
+  <rect x="296" y="80" width="212" height="156" rx="12" fill="#12211d" stroke="#34d399" stroke-width="2"/>
+  <rect x="312" y="98" width="112" height="22" rx="11" fill="#0d1117" stroke="#34d399" stroke-width="1"/>
+  <text x="368" y="113" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">STEP 2 · PURE</text>
+  <text x="312" y="146" fill="#f0f6fc" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="17" font-weight="700">119 Blood Audits</text>
+  <text x="312" y="170" fill="#d1fae5" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5">Lantern DAG simulator (v13.9.1)</text>
+  <text x="312" y="189" fill="#d1fae5" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5">Native axe-core 4.14.1 rules</text>
+  <text x="312" y="216" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">caps: [] · 0 unsafe · 0 FFI</text>
+
+  <!-- Arrow 2 -->
+  <line x1="514" y1="158" x2="550" y2="158" stroke="#34d399" stroke-width="2.5" stroke-linecap="round"/>
+  <polygon points="546,151 558,158 546,165" fill="#34d399"/>
+
+  <!-- Step 3 -->
+  <rect x="560" y="88" width="208" height="140" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="576" y="104" width="66" height="22" rx="11" fill="#1f2937" stroke="#fbbf24" stroke-width="1"/>
+  <text x="609" y="119" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">STEP 3</text>
+  <text x="576" y="152" fill="#f0f6fc" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="17" font-weight="700">4 Lighthouse Scores</text>
+  <text x="576" y="176" fill="#9da7b3" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5">Perf (30) · A11y (51)</text>
+  <text x="576" y="195" fill="#9da7b3" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5">Best Practices (22) · SEO (16)</text>
+  <text x="576" y="216" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">JSON · HTML · SARIF · MCP</text>
+
+  <text x="400" y="258" text-anchor="middle" fill="#9da7b3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">Also ships as pharos_core.wasm (764.4 KB · 0 host imports · 1.25 ms warm)</text>
+</svg>
