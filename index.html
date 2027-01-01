@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>pharos — Single-Binary Lighthouse v13 Replacement in Pure Blood</title>
+  <meta name="description" content="pharos runs all 4 Google Lighthouse categories (119 audits, pure-Blood Lantern simulator, axe-core 4.14.1 parity) in a 4.65 MB native binary with zero Node.js, 0.80 pts parity, and a 0-import 764 KB WASM core.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="pharos — Single-Binary Lighthouse v13 Replacement">
+  <meta property="og:description" content="4.6×–18.3× faster than Google Lighthouse 13.9.1 with 0.80 pts mean |Δ|, 2.5× less total RAM, built-in MCP stdio server, and 0-import WASM.">
+  <meta property="og:url" content="https://tedin7.github.io/pharos/">
+  <meta property="og:image" content="https://tedin7.github.io/pharos/site/share.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="pharos — Maritime-Fast Web Telemetry in Blood">
+  <meta name="twitter:description" content="119 Lighthouse audits, Lantern DAG, 4.65 MB native binary, zero Node.js.">
+  <meta name="twitter:image" content="https://tedin7.github.io/pharos/site/share.png">
+  <link rel="canonical" href="https://tedin7.github.io/pharos/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b192c'/%3E%3Cpath d='M13 26l1.5-14h3L19 26z' fill='%23e6edf6'/%3E%3Cpath d='M14 10h4l-2-4z' fill='%23fbbf24'/%3E%3Ccircle cx='16' cy='10' r='2' fill='%2334d399'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #0b192c;
+      --bg-deep: #081322;
+      --surface: #10243e;
+      --surface-2: #152e4f;
+      --line: #234168;
+      --text: #e6edf6;
+      --muted: #98b2cf;
+      --gold: #fbbf24;
+      --gold-dim: rgba(251, 191, 36, 0.14);
+      --emerald: #34d399;
+      --emerald-dim: rgba(52, 211, 153, 0.14);
+      --rose: #fb7185;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "Liberation Mono", Menlo, monospace;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; overflow-x: clip; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(900px 420px at 88% -60px, rgba(251, 191, 36, 0.14), transparent 65%),
+        radial-gradient(700px 380px at 10% 10%, rgba(52, 211, 153, 0.08), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 16px;
+      line-height: 1.6;
+      overflow-x: clip;
+    }
+    .num { font-variant-numeric: tabular-nums; }
+    a { color: var(--gold); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+    header.nav {
+      position: sticky; top: 0; z-index: 20;
+      background: rgba(11, 25, 44, 0.90);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--line);
+    }
+    .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 60px; gap: 16px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 18px; color: var(--text); letter-spacing: -0.02em; }
+    .brand .beacon { width: 10px; height: 10px; border-radius: 99px; background: var(--gold); box-shadow: 0 0 12px var(--gold); }
+    nav.links { display: flex; gap: 18px; font-size: 14px; font-weight: 600; flex-wrap: wrap; }
+    nav.links a { color: var(--muted); }
+    nav.links a:hover { color: var(--text); text-decoration: none; }
+    .hero { padding: 48px 0 36px; display: grid; grid-template-columns: 1.05fr 1fr; gap: 32px; align-items: center; }
+    .kicker {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-family: var(--font-mono); font-size: 12px; font-weight: 700;
+      color: var(--gold); background: var(--gold-dim);
+      border: 1px solid rgba(251, 191, 36, 0.42);
+      padding: 5px 12px; border-radius: 99px; letter-spacing: 0.04em;
+    }
+    h1 { font-size: clamp(2.1rem, 4.5vw, 3.25rem); line-height: 1.08; letter-spacing: -0.03em; margin: 16px 0 14px; color: var(--text); }
+    .lead { font-size: 17px; color: var(--muted); max-width: 56ch; margin: 0 0 22px; }
+    .copy-bar {
+      display: flex; align-items: center; gap: 10px;
+      background: var(--bg-deep); border: 1px solid var(--line); border-radius: 10px;
+      padding: 10px 12px; font-family: var(--font-mono); font-size: 13px; color: var(--text);
+      overflow-x: auto;
+    }
+    .copy-bar code { flex: 1; white-space: nowrap; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      min-height: 38px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--line);
+      background: var(--surface-2); color: var(--text); font-family: var(--font-sans);
+      font-size: 13px; font-weight: 700; cursor: pointer; white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--gold); }
+    .btn.primary { background: var(--gold); color: #16181d; border-color: var(--gold); }
+    .btn.primary:hover { filter: brightness(1.06); }
+    .hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+    .video-shell {
+      background: var(--bg-deep); border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+      box-shadow: 0 18px 48px rgba(4, 10, 20, 0.5);
+    }
+    .video-shell video { width: 100%; height: auto; display: block; aspect-ratio: 16 / 9; background: #081322; }
+    .video-bar { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-top: 1px solid var(--line); font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+    .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 12px 0 42px; }
+    .stat { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+    .stat .val { font-family: var(--font-mono); font-size: 26px; font-weight: 800; color: var(--emerald); }
+    .stat .val.gold { color: var(--gold); }
+    .stat .lbl { font-size: 13px; color: var(--muted); margin-top: 4px; }
+    section { padding: 34px 0; border-top: 1px solid rgba(35, 65, 104, 0.6); }
+    h2 { font-size: 24px; letter-spacing: -0.02em; margin: 0 0 8px; }
+    .sub { color: var(--muted); margin: 0 0 20px; max-width: 68ch; font-size: 15px; }
+    .sim-grid { display: grid; grid-template-columns: 1.25fr 0.75fr; gap: 22px; }
+    .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
+    .presets { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+    .slider-row { margin-bottom: 14px; }
+    .slider-head { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 4px; }
+    .slider-head .w { color: var(--gold); font-family: var(--font-mono); font-size: 12px; }
+    input[type="range"] { width: 100%; accent-color: var(--emerald); cursor: pointer; }
+    .ring-wrap { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; height: 100%; }
+    .contrib { width: 100%; display: grid; gap: 7px; font-family: var(--font-mono); font-size: 12px; }
+    .contrib-row { display: grid; grid-template-columns: 44px 1fr 48px; align-items: center; gap: 8px; }
+    .bar-bg { height: 8px; background: var(--bg-deep); border-radius: 99px; overflow: hidden; }
+    .bar-fill { height: 100%; background: var(--emerald); border-radius: 99px; transition: width 0.15s ease; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 560px; }
+    th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { font-family: var(--font-mono); font-size: 12px; text-transform: uppercase; color: var(--gold); background: var(--bg-deep); }
+    tr:last-child td { border-bottom: none; }
+    td code { font-family: var(--font-mono); font-size: 13px; color: var(--emerald); }
+    .issues-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
+    .issue-card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; justify-content: space-between; gap: 12px; }
+    .issue-num { font-family: var(--font-mono); font-size: 12px; color: var(--gold); }
+    .issue-title { font-weight: 700; font-size: 15px; color: var(--text); margin: 4px 0; }
+    footer { padding: 28px 0 42px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    @media (max-width: 860px) {
+      .hero, .sim-grid { grid-template-columns: 1fr; }
+      .stats { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (max-width: 480px) {
+      .stats { grid-template-columns: 1fr; }
+      .nav-inner { height: auto; padding: 10px 0; flex-wrap: wrap; }
+    }
+  </style>
+</head>
+<body>
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="#top"><span class="beacon"></span>pharos</a>
+    <nav class="links">
+      <a href="#simulator">Simulator</a>
+      <a href="#api">Quick API</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#agent">Send your agent</a>
+      <a href="https://github.com/tedin7/pharos">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top" class="wrap">
+  <section class="hero" style="border-top:none;">
+    <div>
+      <span class="kicker">PURE BLOOD · LIGHTHOUSE v12/13 TELEMETRY</span>
+      <h1>Lighthouse speed, without Node.js.</h1>
+      <p class="lead">Single 4.65 MB native binary implementing all 4 Google Lighthouse categories (<strong>119 audits</strong>), a pure-Blood <strong>Lantern</strong> discrete-event DAG, <code>axe-core 4.14.1</code> parity, MCP stdio server, and a <code>0</code>-import 764 KB WebAssembly core.</p>
+      <div class="copy-bar">
+        <code id="install-cmd">git clone https://github.com/tedin7/pharos && cd pharos && blood build pharos_cli.main --release -o bin/pharos</code>
+        <button class="btn primary" data-copy="install-cmd">Copy</button>
+      </div>
+      <div class="hero-actions">
+        <a class="btn primary" href="https://github.com/tedin7/pharos">View Repo</a>
+        <a class="btn" href="https://github.com/tedin7/pharos/blob/main/bench/results/BENCHMARK.md">Full Benchmark</a>
+        <a class="btn" href="#simulator">Try Score Simulator</a>
+      </div>
+    </div>
+    <div class="video-shell">
+      <video id="demo-video" autoplay loop muted playsinline poster="site/share.png" aria-label="Animated Lighthouse 4-category rings and speed comparison">
+        <source src="site/demo.mp4" type="video/mp4">
+      </video>
+      <div class="video-bar">
+        <span>4 categories · 0.80 pts parity · 6.7× warm speedup</span>
+        <button class="btn" id="video-toggle" type="button" style="min-height:28px;padding:0 10px;font-size:12px;">Pause</button>
+      </div>
+    </div>
+  </section>
+
+  <div class="stats num">
+    <div class="stat"><div class="val">0.80 pts</div><div class="lbl">Mean |Δ| vs Lighthouse 13.9.1 (30/40 exact 0)</div></div>
+    <div class="stat"><div class="val gold">6.7×</div><div class="lbl">5-site warm speedup (16.4s vs 109.2s)</div></div>
+    <div class="stat"><div class="val">4.65 MB</div><div class="lbl">Single binary vs 212 MB Node + modules</div></div>
+    <div class="stat"><div class="val gold">764 KB</div><div class="lbl"><code>pharos_core.wasm</code>, 0 host imports</div></div>
+  </div>
+
+  <section id="simulator">
+    <h2>Lighthouse v13 Performance Weight &amp; Score Simulator</h2>
+    <p class="sub">Explore how Pharos's Lantern metrics combine using Google Lighthouse's weighted arithmetic mean (FCP 10%, SI 10%, LCP 25%, TBT 30%, CLS 25%) and log-normal scoring curves.</p>
+    <div class="sim-grid">
+      <div class="panel">
+        <div class="presets">
+          <button class="btn" type="button" data-preset="900,1400,1600,40,0.01">example.com (Fast)</button>
+          <button class="btn" type="button" data-preset="1500,2600,2400,180,0.05">rust-lang.org</button>
+          <button class="btn" type="button" data-preset="2900,5100,4300,620,0.18">Heavy SPA</button>
+          <button class="btn" type="button" data-preset="4200,7600,6100,1300,0.34">Slow Mobile 4G</button>
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><label for="s-fcp">First Contentful Paint (FCP)</label><span class="num"><strong id="v-fcp">900 ms</strong> <span class="w">10%</span></span></div>
+          <input id="s-fcp" type="range" min="300" max="5000" step="50" value="900">
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><label for="s-si">Speed Index (SI)</label><span class="num"><strong id="v-si">1400 ms</strong> <span class="w">10%</span></span></div>
+          <input id="s-si" type="range" min="500" max="9000" step="100" value="1400">
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><label for="s-lcp">Largest Contentful Paint (LCP)</label><span class="num"><strong id="v-lcp">1600 ms</strong> <span class="w">25%</span></span></div>
+          <input id="s-lcp" type="range" min="600" max="8000" step="100" value="1600">
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><label for="s-tbt">Total Blocking Time (TBT)</label><span class="num"><strong id="v-tbt">40 ms</strong> <span class="w">30%</span></span></div>
+          <input id="s-tbt" type="range" min="0" max="2000" step="20" value="40">
+        </div>
+        <div class="slider-row" style="margin-bottom:0;">
+          <div class="slider-head"><label for="s-cls">Cumulative Layout Shift (CLS)</label><span class="num"><strong id="v-cls">0.01</strong> <span class="w">25%</span></span></div>
+          <input id="s-cls" type="range" min="0" max="0.50" step="0.01" value="0.01">
+        </div>
+      </div>
+      <div class="panel ring-wrap">
+        <svg viewBox="0 0 140 140" width="156" height="156" aria-label="Simulated Performance Score">
+          <circle cx="70" cy="70" r="56" fill="none" stroke="#1b3456" stroke-width="12"/>
+          <circle id="sim-arc" cx="70" cy="70" r="56" fill="none" stroke="#34d399" stroke-width="12" stroke-linecap="round" transform="rotate(-90 70 70)" stroke-dasharray="351.86" stroke-dashoffset="18"/>
+          <text id="sim-score" x="70" y="76" text-anchor="middle" fill="#e6edf6" font-family="ui-monospace, monospace" font-size="34" font-weight="800">95</text>
+          <text x="70" y="96" text-anchor="middle" fill="#98b2cf" font-family="ui-sans-serif, sans-serif" font-size="11" font-weight="700">PERF</text>
+        </svg>
+        <div class="contrib num" id="sim-breakdown"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="benchmarks">
+    <h2>Speed &amp; Parity vs Google Lighthouse 13.9.1</h2>
+    <p class="sub">Linux aarch64, Chromium 138.0.7204.168, Node v24.20.0. Total 5-site run drops from 109.19s to 16.42s warm (runner RSS 8.1–25.2 MB vs 398–463 MB).</p>
+    <div class="table-wrap">
+      <table class="num">
+        <thead><tr><th>Site</th><th>LH 13.9.1</th><th>Pharos Cold</th><th>Pharos Warm</th><th>--native (0-Chrome)</th><th>Full Tree RAM</th></tr></thead>
+        <tbody>
+          <tr><td><code>example.com</code></td><td>16.32 s</td><td>2.63 s (6.2×)</td><td><strong>0.89 s (18.3×)</strong></td><td>0.27 s (61.3×)</td><td>1,681 → 731 MB</td></tr>
+          <tr><td><code>rust-lang.org</code></td><td>12.03 s</td><td>3.60 s (3.3×)</td><td><strong>2.31 s (5.2×)</strong></td><td>1.01 s (11.9×)</td><td>1,722 → 738 MB</td></tr>
+          <tr><td><code>en.wikipedia.org</code></td><td>15.59 s</td><td>5.56 s (2.8×)</td><td><strong>3.13 s (5.0×)</strong></td><td>2.23 s (7.0×)</td><td>1,857 → 754 MB</td></tr>
+          <tr><td><code>go.dev</code></td><td>17.18 s</td><td>6.36 s (2.7×)</td><td><strong>3.75 s (4.6×)</strong></td><td>8.63 s (2.0×)</td><td>1,834 → 758 MB</td></tr>
+          <tr><td><code>tailwindcss.com</code></td><td>48.07 s</td><td>8.01 s (6.0×)</td><td><strong>6.34 s (7.6×)</strong></td><td>2.37 s (20.3×)</td><td>2,029 → 762 MB</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="api">
+    <h2>You need &nbsp;|&nbsp; You write</h2>
+    <p class="sub">Pure <code>pharos_core</code> and <code>pharos_wasm</code> declare <code>caps: []</code> — zero unsafe, zero FFI, zero filesystem/network access.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>You need</th><th>You write</th></tr></thead>
+        <tbody>
+          <tr><td>Full 4-category mobile audit (119 audits)</td><td><code>./bin/pharos https://example.com</code></td></tr>
+          <tr><td>Desktop 3-run median + JSON &amp; HTML</td><td><code>./bin/pharos https://example.com --desktop --runs 3 --json-out r.json --html-out r.html</code></td></tr>
+          <tr><td>Persistent warm Chromium daemon</td><td><code>./bin/pharos daemon --port 9229 &amp; ./bin/pharos https://example.com --port 9229</code></td></tr>
+          <tr><td>Zero-Chrome fast static check (~6 MB RAM)</td><td><code>./bin/pharos https://example.com --native</code></td></tr>
+          <tr><td>Whole-site crawl with template clustering</td><td><code>./bin/pharos crawl https://example.com --max-pages 50 --max-depth 3</code></td></tr>
+          <tr><td>CI regression gate + baseline compare</td><td><code>./bin/pharos https://example.com --compare base.json --fail-under perf=85,a11y=95,seo=95</code></td></tr>
+          <tr><td>MCP JSON-RPC stdio server for AI agents</td><td><code>./bin/pharos mcp</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3 style="margin:22px 0 8px;font-size:17px;">Install the Agent Skill</h3>
+    <div class="copy-bar">
+      <code id="skill-cmd">npx skills add tedin7/pharos</code>
+      <button class="btn primary" data-copy="skill-cmd">Copy</button>
+    </div>
+  </section>
+
+  <section id="agent">
+    <h2>Send your agent</h2>
+    <p class="sub">Open issues fetched live from GitHub. Copy a ready-to-paste prompt to have your coding agent solve an issue following <code>JOIN.md</code> and <code>skills/pharos/SKILL.md</code>.</p>
+    <div class="issues-grid" id="issues-list"></div>
+  </section>
+</main>
+
+<footer class="wrap">
+  <span>pharos · MIT License · Independent open-source project (not affiliated with Google Lighthouse or Blood).</span>
+  <span><a href="https://github.com/tedin7/pharos">GitHub</a> · <a href="https://github.com/tedin7/pharos/blob/main/docs/ROADMAP.md">Roadmap</a> · <a href="https://github.com/tedin7/pharos/blob/main/SECURITY.md">Security</a> · <a href="https://github.com/tedin7/pharos/blob/main/CHANGELOG.md">Changelog</a></span>
+</footer>
+
+<script>
+(() => {
+  const video = document.getElementById('demo-video');
+  const vbtn = document.getElementById('video-toggle');
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduce && video) { video.pause(); vbtn.textContent = 'Play'; }
+  if (vbtn && video) {
+    vbtn.addEventListener('click', () => {
+      if (video.paused) { video.play(); vbtn.textContent = 'Pause'; }
+      else { video.pause(); vbtn.textContent = 'Play'; }
+    });
+  }
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-copy]');
+    if (!btn) return;
+    const el = document.getElementById(btn.getAttribute('data-copy'));
+    if (!el) return;
+    navigator.clipboard.writeText(el.textContent.trim()).then(() => {
+      const old = btn.textContent; btn.textContent = 'Copied'; setTimeout(() => btn.textContent = old, 1400);
+    });
+  });
+
+  // Lighthouse log-normal CDF approximation
+  function erf(x) {
+    const s = x >= 0 ? 1 : -1; x = Math.abs(x);
+    const t = 1 / (1 + 0.3275911 * x);
+    const y = 1 - (((((1.061405429*t - 1.453152027)*t) + 1.421413741)*t - 0.284496736)*t + 0.254829592)*t*Math.exp(-x*x);
+    return s * y;
+  }
+  function logNormalScore(val, p10, median) {
+    if (val <= 0) return 1;
+    const loc = Math.log(median);
+    const z = Math.log(val / median) / ((Math.log(p10) - loc) / -1.2815515655);
+    return Math.max(0, Math.min(1, 0.5 * (1 - erf(z / Math.SQRT2))));
+  }
+  const metrics = [
+    { id: 'fcp', label: 'FCP', w: 0.10, p10: 1800, med: 3000, fmt: v => `${v} ms` },
+    { id: 'si',  label: 'SI',  w: 0.10, p10: 3387, med: 5800, fmt: v => `${v} ms` },
+    { id: 'lcp', label: 'LCP', w: 0.25, p10: 2500, med: 4000, fmt: v => `${v} ms` },
+    { id: 'tbt', label: 'TBT', w: 0.30, p10: 200,  med: 600,  fmt: v => `${v} ms` },
+    { id: 'cls', label: 'CLS', w: 0.25, p10: 0.10, med: 0.25, fmt: v => Number(v).toFixed(2) },
+  ];
+  const arc = document.getElementById('sim-arc');
+  const scoreEl = document.getElementById('sim-score');
+  const breakdown = document.getElementById('sim-breakdown');
+  const circ = 2 * Math.PI * 56;
+  function updateSim() {
+    let total = 0; let html = '';
+    for (const m of metrics) {
+      const val = parseFloat(document.getElementById('s-' + m.id).value);
+      document.getElementById('v-' + m.id).textContent = m.fmt(val);
+      const s = logNormalScore(val, m.p10, m.med);
+      const pct = Math.round(s * 100);
+      total += s * m.w;
+      const col = pct >= 90 ? '#34d399' : (pct >= 50 ? '#fbbf24' : '#fb7185');
+      html += `<div class="contrib-row"><span>${m.label}</span><div class="bar-bg"><div class="bar-fill" style="width:${pct}%;background:${col}"></div></div><span style="text-align:right;color:${col}">${pct}</span></div>`;
+    }
+    const finalScore = Math.round(total * 100);
+    const color = finalScore >= 90 ? '#34d399' : (finalScore >= 50 ? '#fbbf24' : '#fb7185');
+    arc.style.strokeDashoffset = String(circ * (1 - finalScore / 100));
+    arc.setAttribute('stroke', color);
+    scoreEl.textContent = String(finalScore);
+    breakdown.innerHTML = html;
+  }
+  metrics.forEach(m => document.getElementById('s-' + m.id).addEventListener('input', updateSim));
+  document.querySelectorAll('[data-preset]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const vals = btn.getAttribute('data-preset').split(',');
+      metrics.forEach((m, i) => { document.getElementById('s-' + m.id).value = vals[i]; });
+      updateSim();
+    });
+  });
+  updateSim();
+
+  const fallbackIssues = [
+    { number: 5, title: 'Add macOS (arm64) CI check and document cross-platform Chromium discovery', html_url: 'https://github.com/tedin7/pharos/issues/5' },
+    { number: 4, title: 'Add opt-in --screenshots filmstrip capture flag (disabled by default)', html_url: 'https://github.com/tedin7/pharos/issues/4' },
+    { number: 3, title: 'Sync stale Blood 0.0.25 toolchain references to 0.0.28', html_url: 'https://github.com/tedin7/pharos/issues/3' },
+    { number: 2, title: 'Clean up empty_catch_swallow / silent_catch warnings in daemon.blood and collector.blood', html_url: 'https://github.com/tedin7/pharos/issues/2' },
+    { number: 1, title: 'Clean up Blood 0.0.28 blood lint warnings in pkg/pharos_core', html_url: 'https://github.com/tedin7/pharos/issues/1' },
+  ];
+  const container = document.getElementById('issues-list');
+  function renderIssues(items) {
+    container.innerHTML = items.map(it => {
+      const prompt = `Clone tedin7/pharos, read JOIN.md and skills/pharos/SKILL.md, and fix issue #${it.number}: "${it.title}". Run blood check --all-errors and blood test --release before opening a PR.`;
+      const pid = 'ip-' + it.number;
+      return `<div class="issue-card"><div><div class="issue-num">ISSUE #${it.number}</div><a class="issue-title" href="${it.html_url}">${it.title.replace(/</g,'&lt;')}</a></div><div style="display:flex;gap:8px;align-items:center;"><button class="btn primary" type="button" data-copy="${pid}">Copy agent prompt</button><a class="btn" href="${it.html_url}">Open</a><span id="${pid}" hidden>${prompt.replace(/</g,'&lt;')}</span></div></div>`;
+    }).join('');
+  }
+  fetch('https://api.github.com/repos/tedin7/pharos/issues?state=open&per_page=10')
+    .then(r => r.ok ? r.json() : Promise.reject())
+    .then(data => {
+      const pure = data.filter(x => !x.pull_request);
+      renderIssues(pure.length ? pure : fallbackIssues);
+    })
+    .catch(() => renderIssues(fallbackIssues));
+})();
+</script>
+</body>
+</html>

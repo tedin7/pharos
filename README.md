@@ -1,18 +1,56 @@
-# pharos
+<p align="center">
+  <a href="https://tedin7.github.io/pharos/">
+    <img src="site/headline.png" alt="pharos — Pure-Blood Lighthouse v13 Replacement" width="838">
+  </a>
+</p>
 
-[![CI](https://github.com/tedin7/pharos/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/pharos/actions/workflows/ci.yml)
-[![BloodPkg](https://img.shields.io/badge/BloodPkg-pharos__core-c41e3a.svg)](https://bloodpkg.org/pkg/tedin7/pharos/pharos_core/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Blood](https://img.shields.io/badge/blood-0.0.28-e3142b.svg)](https://github.com/anomalyco/blood)
-[![WASM](https://img.shields.io/badge/wasm-0%20imports%20%7C%20764%20KB-654ff0.svg)](wasm/README.md)
+<p align="center">
+  <a href="https://tedin7.github.io/pharos/"><strong>Live Demo &amp; Simulator</strong></a> ·
+  <a href="docs/ROADMAP.md">Roadmap</a> ·
+  <a href="skills/pharos/SKILL.md">Agent Skill</a> ·
+  <a href="JOIN.md">Join with an agent</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="llms.txt">llms.txt</a>
+</p>
 
-[Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
+<p align="center">
+  <a href="https://github.com/tedin7/pharos/actions/workflows/ci.yml"><img src="https://github.com/tedin7/pharos/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://bloodpkg.org/pkg/tedin7/pharos/pharos_core/"><img src="https://img.shields.io/badge/BloodPkg-pharos__core-c41e3a.svg" alt="BloodPkg"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-0.0.28-e3142b.svg" alt="Blood"></a>
+  <a href="wasm/README.md"><img src="https://img.shields.io/badge/wasm-0%20imports%20%7C%20764%20KB-654ff0.svg" alt="WASM"></a>
+</p>
 
 A native, single-binary **Google Lighthouse v12/13 replacement** written in [Blood](https://github.com/anomalyco/blood).
 
 `pharos` runs all 4 Lighthouse categories (**119 audits**: Performance with a pure-Blood port of Google Lighthouse `13.9.1`'s discrete-event **Lantern** simulator, Accessibility with `axe-core 4.14.1` parity, Best Practices, and SEO) over live Chromium via Chrome DevTools Protocol ([`tedin7/bloodwright`](https://github.com/tedin7/bloodwright)), with zero Node.js, zero `node_modules`, a zero-Chrome `--native` fast mode, a `0`-import WebAssembly core, and a built-in MCP stdio server.
 
 > Independent open-source project — not affiliated with Google Lighthouse or the Blood project. Built with AI assistance.
+
+## You need &nbsp;|&nbsp; You write
+
+| You need | You write |
+|---|---|
+| Full 4-category mobile audit (119 audits) | `./bin/pharos https://example.com` |
+| Desktop + 3-run median + JSON & HTML report | `./bin/pharos https://example.com --desktop --runs 3 --json-out report.json --html-out report.html` |
+| Persistent warm Chromium daemon (`0.89–6.34s`) | `./bin/pharos daemon --port 9229 & ./bin/pharos https://example.com --port 9229` |
+| Zero-Chrome fast static check (`~6 MB` RAM) | `./bin/pharos https://example.com --native` |
+| Whole-site crawl with template clustering | `./bin/pharos crawl https://example.com --max-pages 50 --max-depth 3` |
+| CI regression diff & score gate | `./bin/pharos https://example.com --compare baseline.json --fail-under perf=85,a11y=95,seo=95` |
+| Offline trace / local HTML audit | `./bin/pharos analyze trace.json --url https://example.com` |
+| MCP JSON-RPC stdio server for AI agents | `./bin/pharos mcp` |
+
+## Agent Skill
+
+```sh
+npx skills add tedin7/pharos
+```
+
+## Help build it
+
+Paste this into your coding agent to contribute:
+
+> Clone `tedin7/pharos`, read `JOIN.md`, `AGENTS.md`, and `skills/pharos/SKILL.md`, pick an open issue from `https://github.com/tedin7/pharos/issues`, keep `pharos_core`/`pharos_wasm` strictly `caps: []`, and verify with `blood check --all-errors && blood test --release` before opening a PR.
 
 ---
 
@@ -51,22 +89,6 @@ On an extended 16-site suite (adding 6 unseen sites: `kernel.org`, `news.ycombin
 
 ---
 
-## Why Pharos over Google Lighthouse
-
-| Capability | Google Lighthouse `13.9.1` | Pharos `v0.1.0` |
-|---|---|---|
-| Runtime & install | Node.js + ~95 MB `node_modules` (`212 MB` total) | Single `4.65 MB` native binary (zero Node.js; still uses Chromium for live audits) |
-| Total memory (incl. Chrome) | `1,681–2,029 MB` (Node + Chromium tree) | `731–762 MB` warm (`983–1,101 MB` cold) — **2.3×–2.7× less total RAM** (`~1.0–1.27 GB` saved) |
-| Runner memory (CLI only) | `398–463 MB` Node RSS | `8–25 MB` cold (`3.4 MB` warm CLI, `6 MB` `--native` 0-Chrome) |
-| Performance engine | JS Lantern (`@paulirish/trace_engine`) | Pure-Blood Lantern discrete-event DAG (`3,398 LOC`) |
-| Persistent warm mode | None (cold boot every run) | Built-in `pharos daemon` (`0.89–6.34 s` full Chromium audit) |
-| Multi-run median stability | External Lighthouse CI wrapper | Built-in `--runs N` (cold Chrome per run, median selection) |
-| Whole-site crawling | Single URL only | Built-in `--crawl` (HTTP sweep + route-template clustering + CDP pool) |
-| CI & AI integrations | JSON / HTML | LHR JSON, HTML, SARIF 2.1.0, Markdown, `--compare`, `--fail-under`, MCP stdio (`pharos mcp`) |
-| Edge / browser embedding | Not embeddable | Zero-import `pharos_core.wasm` (`764 KB`, `1.25 ms` warm) |
-
----
-
 ## Quick Start
 
 ### Build from source
@@ -80,37 +102,6 @@ blood pkg fetch
 blood check --all-errors
 blood test --release
 blood build pharos_cli.main --release -o bin/pharos
-```
-
-### Run audits
-
-```sh
-# Single mobile audit (full Chromium CDP + Lantern simulation + 119 audits)
-./bin/pharos https://example.com
-
-# Desktop form factor + 3-run median stability + LHR JSON + HTML report
-./bin/pharos https://example.com --desktop --runs 3 --json-out report.json --html-out report.html
-
-# Persistent warm Chromium daemon (0.89s–6.3s per audit)
-./bin/pharos daemon --port 9229 &
-./bin/pharos https://example.com --port 9229
-./bin/pharos daemon --port 9229 --stop
-
-# Zero-Chrome fast static + subresource audit (~0.3–2.4s, ~6 MB RAM)
-./bin/pharos https://example.com --native
-
-# Whole-site crawl with route-template clustering
-./bin/pharos crawl https://example.com --max-pages 50 --max-depth 3
-
-# CI regression diff & score gate (exits 1 if below thresholds)
-./bin/pharos https://example.com --compare baseline.json --fail-under perf=85,a11y=95,seo=95
-
-# Offline Chrome DevTools trace analysis & local HTML auditing
-./bin/pharos analyze trace.json --url https://example.com
-./bin/pharos audit-html dist/index.html --url https://example.com
-
-# Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI agents
-./bin/pharos mcp
 ```
 
 ### GitHub Action
@@ -160,26 +151,19 @@ pharos/
 
 ## Limitations
 
-Be aware of what Pharos intentionally omits or does not yet match 1:1 with Google Lighthouse `13.9.1`:
-
-- **No filmstrip screenshots / visual Speed Index:** Pharos omits `disabled-by-default-devtools.screenshot` to stay 4×–18× faster and avoid multi-megabyte JPEG trace bloat. Speed Index uses Lantern's layout-based Speed Index (`computeLayoutBasedSpeedIndex`) rather than visual filmstrip frame histograms, and HTML reports contain no screenshot strip.
-- **Real Chromium is still required for live parity:** Default browser and `daemon` modes drive a real Chromium binary over CDP — Pharos replaces the Node.js runtime, `node_modules`, and JS Trace Engine, not the browser itself. `--native` mode and `pharos_core.wasm` run with zero Chrome, but perform static/HTTP-only checks (no client-side JS execution, no real paint/CLS/TBT measurements).
-- **Variance on dynamic JS-heavy SPAs:** Across 10 public sites (`--runs 3` cold medians), mean |Δ| is `0.80 pts` (`2.50 pts` Performance, `max 7`), tighter than Lighthouse's own 3-run variance (`4.3` mean / `14` max). However, single runs (`--runs 1`) or pages with tasks straddling FCP (e.g. `svelte.dev`, where Lighthouse itself swung `18 pts` across 3 runs) can vary more — use `--runs 3` for CI regression gates.
-- **Narrower diagnostic surface than full Lighthouse:** Pharos implements **119** scoring and core diagnostic audits (30 Performance, 51 Accessibility, 22 Best Practices, 16 SEO). It does **not** include Lighthouse's newer Insights panels, full JS source-map symbolication, third-party entity database (`third-party-web`), or CSS/JS coverage unless `--trace` is passed.
-- **Native Accessibility engine (not `axe-core.js`):** Accessibility rules are implemented natively in Blood + DOM probe (modeled on `axe-core 4.14.1`, `0.30–0.44 pt` mean |Δ| across 16 sites, `14/16` exact `0`). Rare edge cases in deep Shadow DOM, cross-origin iframes, or complex dynamic ARIA widgets may differ from `axe-core.js`.
-- **Pre-alpha toolchain & platform support:** Written in Blood `0.0.25` (pre-alpha compiler and stdlib TLS; no backwards-compatibility guarantee before 1.0). Verified on Linux `aarch64` and `x86_64`; macOS and Windows are not yet battle-tested.
-
----
+- **No filmstrip screenshots / visual Speed Index:** Pharos omits `disabled-by-default-devtools.screenshot` to stay 4×–18× faster. Speed Index uses Lantern's layout-based Speed Index (`computeLayoutBasedSpeedIndex`).
+- **Real Chromium is still required for live parity:** Default browser and `daemon` modes drive Chromium over CDP — `--native` and `pharos_core.wasm` run with zero Chrome (static/HTTP-only).
+- **Variance on dynamic JS-heavy SPAs:** Use `--runs 3` for CI regression gates.
+- **Narrower diagnostic surface:** Implements **119** scoring and core diagnostic audits (30 Performance, 51 Accessibility, 22 Best Practices, 16 SEO).
+- **Native Accessibility engine (not `axe-core.js`):** Rare edge cases in deep Shadow DOM, cross-origin iframes, or dynamic ARIA widgets may differ from `axe-core.js`.
+- **Pre-alpha toolchain & platform support:** Built with Blood `0.0.28` (`#de7e0ab5`). Verified on Linux `aarch64` and `x86_64`.
 
 ## Docs
 
-- [Benchmark & Parity Report](bench/results/BENCHMARK.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Audit Matrix & Plan](docs/PLAN.md)
-- [Progress Log](docs/PROGRESS.md)
+- [Benchmark & Parity Report](bench/results/BENCHMARK.md) · [Architecture](docs/ARCHITECTURE.md) · [Audit Matrix & Plan](docs/PLAN.md) · [Progress Log](docs/PROGRESS.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## License & Attributions
 
 - **Pharos:** [MIT License](LICENSE).
-- **Lantern simulator algorithms (`lantern_net.blood`, `lantern_graph.blood`, `lantern_sim.blood`, `lantern.blood`):** Ported in Blood from Google Lighthouse / Chromium Trace Engine (Apache-2.0).
+- **Lantern simulator algorithms:** Ported in Blood from Google Lighthouse / Chromium Trace Engine (Apache-2.0).
 - **Accessibility rule semantics:** Modeled after `axe-core 4.14.1` (MPL-2.0) / Google Lighthouse v13 audit definitions (Apache-2.0).
