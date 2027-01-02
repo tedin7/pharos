@@ -23,7 +23,6 @@ Lock {
       name: "playwright"
       url: "https://github.com/tedin7/bloodwright.git"
       version: "0.1.2"
-      ref: "refs/heads/pharos-cdp-facade"
       commit: "35cd6f4eff284f623162ff196530960d9140678a"
       hash: "blake3:35e403a9223f15e5b11ef51889d91552a8194a92a4f618c020ce9ed21fabb681"
       caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]

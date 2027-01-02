@@ -3,6 +3,6 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "pharos_core" }
-        Dep { name: "playwright", source: .Git { url: "https://github.com/tedin7/bloodwright.git", branch: "pharos-cdp-facade" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Dep { name: "playwright", source: .Git { url: "https://github.com/tedin7/bloodwright.git", rev: "35cd6f4eff284f623162ff196530960d9140678a" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
     ]
 }
